@@ -23,6 +23,8 @@ Backend/API/data/
 *.onnx
 *.engine
 *.npz
+# zipped weight bundles (e.g. ball_detector_finetuned.zip is ~744MB)
+Backend/MachineLearning/models/*.zip
 
 
 Backend/Analysis/GameStatusDetection/Models/
