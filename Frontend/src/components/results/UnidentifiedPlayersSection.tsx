@@ -27,38 +27,130 @@ import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import UndoIcon from "@mui/icons-material/Undo";
 import VisibilityOffIcon from "@mui/icons-material/VisibilityOff";
 import { api } from "../../lib/api";
-import type { CandidateGroup, Job, NamesUpdateOut, Player } from "../../lib/types";
+import type { CandidateGroup, Job, NamesUpdateOut, Player, PlayerSidesOut } from "../../lib/types";
+import { useElementSize } from "../../lib/useElementSize";
 import { LockOverlay } from "../LockOverlay";
 import { CardTilesSkeleton } from "../Skeletons";
 import { RedoButton } from "./RedoButton";
+import { SideSetFilter, type CourtSide, type SetOption } from "./SideSetFilter";
 import { formatTimestamp } from "./types";
 
-// Matches the identified-player grid on the Players page, so a thumbnail
-// tile reads the same size whether it's showing up there or here.
+// A thumbnail tile's proportions and largest size - matches the identified-
+// player grid on the Players page, so a photo reads the same whether it's
+// showing up there or here. The tile itself is no longer a fixed size: see
+// pickTileWidth, which shrinks it (keeping these proportions) when there are
+// more players than fit on screen at full size.
 const PLAYER_TILE_WIDTH = 150;
 const PLAYER_TILE_HEIGHT = 280;
 const VISIBLE_THUMB_COUNT = 3;
 
-// `showIdentificationBox` opts into player.identification_thumbnail_base64
-// (a copy of the thumbnail with a white highlight box around the subject) -
-// only set server-side when another player's box actually crowds into the
-// crop. Pass it only for tiles that are still being decided (the
-// Unidentified group, and its selections in ResolvePanel above); the
-// resolved Identified/Ignored tiles below, and every other page that shows
-// a player's thumbnail (Players/Teams/Stats), always get the plain photo.
-function PlayerThumbnail({ player, showIdentificationBox = false }: { player: Player; showIdentificationBox?: boolean }) {
-  const src = (showIdentificationBox && player.identification_thumbnail_base64) || player.thumbnail_base64;
-  return src ? (
+// Widths pickTileWidth chooses between, largest first. A handful of steps
+// rather than any width that fits: tiles resize as players get resolved (fewer
+// left means bigger tiles), and a step of a few pixels per assignment would
+// have the whole wall constantly shimmering under the reviewer's cursor.
+// Nothing goes below the smallest one - past that a photo stops being
+// recognisable, which defeats the point of reviewing it.
+const TILE_WIDTH_STEPS = [150, 134, 120, 108, 96];
+const TILE_GAP_PX = 8;
+// How far a tile may grow past its step to soak up a row's leftover width -
+// capped so a group of two doesn't become two enormous photos.
+const TILE_GROWTH = 1.2;
+// Rough vertical cost of one group card around its tiles (header, padding,
+// gap) - only used to estimate whether everything fits on screen.
+const GROUP_OVERHEAD_PX = 72;
+// A group card never packs narrower than this - its header (title, counts,
+// Select all) needs the room.
+const GROUP_MIN_WIDTH_PX = 240;
+
+// The largest tile width at which every unidentified tile fits in the
+// scroller without scrolling - or the smallest step when nothing does (a
+// long match with hundreds of fragments), so that's the most that ever fits
+// on one screen. Estimated rather than measured: groups pack side by side in
+// ways that aren't worth simulating, so this errs towards a slightly smaller
+// tile rather than one that leaves the last row hanging off the bottom.
+function pickTileWidth(areaWidth: number, areaHeight: number, tileCount: number, groupCount: number): number {
+  if (areaWidth <= 0 || areaHeight <= 0 || tileCount === 0) return TILE_WIDTH_STEPS[0];
+  for (const width of TILE_WIDTH_STEPS) {
+    const columns = Math.max(1, Math.floor((areaWidth + TILE_GAP_PX) / (width + TILE_GAP_PX)));
+    const rows = Math.ceil(tileCount / columns);
+    const tileHeight = (width * PLAYER_TILE_HEIGHT) / PLAYER_TILE_WIDTH;
+    if (rows * (tileHeight + TILE_GAP_PX) + groupCount * GROUP_OVERHEAD_PX <= areaHeight) return width;
+  }
+  return TILE_WIDTH_STEPS[TILE_WIDTH_STEPS.length - 1];
+}
+
+// A wrapping grid of same-size tiles that fills whatever width it's given.
+//
+// Columns are counted against the tile's minimum width (`1fr` has no definite
+// maximum, so auto-fill falls back to the minimum) - a `minmax(min, max)`
+// track would be counted against its MAX, which undercounts and drops a
+// two-photo group into a single column. The growth cap is applied to the grid
+// as a whole instead: no wider than its tiles could use at TILE_GROWTH.
+function tileGridSx(tileWidth: number, tileCount: number) {
+  return {
+    display: "grid",
+    gridTemplateColumns: `repeat(auto-fill, minmax(${tileWidth}px, 1fr))`,
+    gap: `${TILE_GAP_PX}px`,
+    maxWidth: `${tileCount * (Math.round(tileWidth * TILE_GROWTH) + TILE_GAP_PX)}px`,
+  } as const;
+}
+
+// Flex sizing that lets a block claim room in proportion to how many tiles it
+// holds: it wants exactly enough width for its tiles (basis), takes a
+// proportionate share of any row's spare width (grow), and never stretches
+// past what its tiles could use (max) - so small groups sit side by side and
+// large ones take a row to themselves, instead of every group being a
+// full-width strip with most of it empty.
+function packedBlockSx(tileCount: number, tileWidth: number, extraPx: number) {
+  const basis = Math.max(GROUP_MIN_WIDTH_PX, tileCount * (tileWidth + TILE_GAP_PX) + extraPx);
+  const max = Math.max(basis, tileCount * (Math.round(tileWidth * TILE_GROWTH) + TILE_GAP_PX) + extraPx);
+  return { flex: `${tileCount} 1 ${basis}px`, minWidth: 0, maxWidth: `min(100%, ${max}px)` } as const;
+}
+
+// `showIdentificationBox` asks the server for the spotlighted variant (a
+// copy of the thumbnail with a white highlight box around the subject) -
+// only actually different from the plain crop when another player's box
+// crowds into it, which the server decides on its own. Pass it only for
+// tiles that are still being decided (the Unidentified group, and its
+// selections in ResolvePanel above); the resolved Identified/Ignored tiles
+// below, and every other page that shows a player's thumbnail
+// (Players/Teams/Stats), always get the plain photo.
+//
+// Fetched lazily from its own endpoint rather than embedded as base64 in
+// the /players payload - see api.playerThumbnailUrl. That's what lets a
+// job with hundreds of unidentified fragments still paint this page
+// immediately: the browser only pays for a video seek on whichever tiles
+// are actually near the viewport, instead of the server decoding every
+// single one before this page can show anything at all.
+function PlayerThumbnail({
+  jobId,
+  player,
+  showIdentificationBox = false,
+}: {
+  jobId: string;
+  player: Player;
+  showIdentificationBox?: boolean;
+}) {
+  const [failed, setFailed] = useState(false);
+
+  if (!player.has_thumbnail || failed) {
+    return (
+      <Box sx={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
+        <PersonIcon sx={{ fontSize: 48, color: "text.disabled" }} />
+      </Box>
+    );
+  }
+
+  return (
     <Box
       component="img"
-      src={`data:image/jpeg;base64,${src}`}
+      src={api.playerThumbnailUrl(jobId, player.stable_id, showIdentificationBox)}
       alt={`Player ${player.stable_id}`}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailed(true)}
       sx={{ width: "100%", height: "100%", objectFit: "cover", display: "block" }}
     />
-  ) : (
-    <Box sx={{ width: "100%", height: "100%", display: "flex", alignItems: "center", justifyContent: "center" }}>
-      <PersonIcon sx={{ fontSize: 48, color: "text.disabled" }} />
-    </Box>
   );
 }
 
@@ -73,11 +165,13 @@ function playerHoverLabel(player: Player): string {
 }
 
 function UnidentifiedPlayerTile({
+  jobId,
   player,
   selected,
   onSelect,
   onPreview,
 }: {
+  jobId: string;
   player: Player;
   selected: boolean;
   onSelect: () => void;
@@ -89,8 +183,9 @@ function UnidentifiedPlayerTile({
         onClick={onSelect}
         variant="outlined"
         sx={{
-          width: PLAYER_TILE_WIDTH,
-          flexShrink: 0,
+          // Fills its grid cell (see tileGridSx) - the size is the grid's
+          // decision, not the tile's.
+          width: "100%",
           overflow: "hidden",
           cursor: "pointer",
           borderColor: selected ? "primary.main" : "divider",
@@ -102,8 +197,15 @@ function UnidentifiedPlayerTile({
           "&:hover .preview-button, & .preview-button:focus-visible": { opacity: 1 },
         }}
       >
-        <Box sx={{ position: "relative", width: "100%", height: PLAYER_TILE_HEIGHT, bgcolor: "action.hover" }}>
-          <PlayerThumbnail player={player} showIdentificationBox />
+        <Box
+          sx={{
+            position: "relative",
+            width: "100%",
+            aspectRatio: `${PLAYER_TILE_WIDTH} / ${PLAYER_TILE_HEIGHT}`,
+            bgcolor: "action.hover",
+          }}
+        >
+          <PlayerThumbnail jobId={jobId} player={player} showIdentificationBox />
 
           <Tooltip title="See the whole frame this photo came from">
             <IconButton
@@ -161,6 +263,7 @@ function UnidentifiedPlayerTile({
 // back is enough for what's meant to be an occasional correction, not the
 // primary workflow.
 function ResolvedPlayerTile({
+  jobId,
   player,
   label,
   undoTooltip,
@@ -168,6 +271,7 @@ function ResolvedPlayerTile({
   onPreview,
   disabled,
 }: {
+  jobId: string;
   player: Player;
   label: string;
   undoTooltip: string;
@@ -179,15 +283,21 @@ function ResolvedPlayerTile({
     <Card
       variant="outlined"
       sx={{
-        width: PLAYER_TILE_WIDTH,
-        flexShrink: 0,
+        width: "100%",
         overflow: "hidden",
         "&:hover .preview-button, & .preview-button:focus-visible": { opacity: 1 },
       }}
     >
       <Tooltip title={playerHoverLabel(player)}>
-        <Box sx={{ position: "relative", width: "100%", height: PLAYER_TILE_HEIGHT * 0.6, bgcolor: "action.hover" }}>
-          <PlayerThumbnail player={player} />
+        <Box
+          sx={{
+            position: "relative",
+            width: "100%",
+            aspectRatio: `${PLAYER_TILE_WIDTH} / ${PLAYER_TILE_HEIGHT * 0.6}`,
+            bgcolor: "action.hover",
+          }}
+        >
+          <PlayerThumbnail jobId={jobId} player={player} />
 
           {/* Ignored players deliberately arrive with no photo (see
               players.list_players), so this is the only way to see who one
@@ -206,7 +316,7 @@ function ResolvedPlayerTile({
                 position: "absolute",
                 top: 4,
                 left: 4,
-                opacity: player.thumbnail_base64 ? 0 : 1,
+                opacity: player.has_thumbnail ? 0 : 1,
                 transition: "opacity 0.1s ease",
                 bgcolor: "rgba(0, 0, 0, 0.55)",
                 color: "#fff",
@@ -248,49 +358,100 @@ function ResolvedPlayerTile({
 // exactly one code path that writes names, and its simultaneous-name guard
 // applies to a group assign just as it does to a hand-picked selection.
 function SuggestedGroupCard({
+  jobId,
   group,
-  members,
+  parts,
+  tileWidth,
   selectedIds,
   onToggle,
   onPreview,
-  onSelectAll,
+  onSelect,
   disabled,
 }: {
+  jobId: string;
   group: CandidateGroup;
-  members: Player[];
+  // The group's members, already split into the sub-groups that were joined
+  // on strong evidence and narrowed to the tiles still unidentified.
+  parts: Player[][];
+  tileWidth: number;
   selectedIds: Set<number>;
   onToggle: (stableId: number) => void;
   onPreview: (player: Player) => void;
-  onSelectAll: () => void;
+  // Adds these tiles to the selection - the whole group, or one part of it.
+  onSelect: (players: Player[]) => void;
   disabled: boolean;
 }) {
+  const members = parts.flat();
   const allSelected = members.every((p) => selectedIds.has(p.stable_id));
 
+  // Most parts are a single photo that only joined because nothing better was
+  // left, and a box apiece for those would bury the parts that mean something.
+  // They share one row instead, after the real sub-groups.
+  const strongParts = parts.filter((part) => part.length > 1);
+  const weakerPhotos = parts.filter((part) => part.length === 1).flat();
+  const rows = [
+    ...strongParts.map((players, index) => ({ label: `Part ${index + 1}`, players })),
+    ...(weakerPhotos.length > 0 ? [{ label: "Joined on weaker evidence", players: weakerPhotos }] : []),
+  ];
+
+  // The card is sized by how many photos it holds (see packedBlockSx), so the
+  // parent can lay cards out side by side and fill the row rather than giving
+  // each group a full-width strip.
   return (
-    <Card variant="outlined" sx={{ p: 1.5, mb: 1.5 }}>
-      <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 1, flexWrap: "wrap" }}>
+    <Card variant="outlined" sx={{ p: 1.5, ...packedBlockSx(members.length, tileWidth, 28) }}>
+      <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 1, flexWrap: "wrap", rowGap: 0.5 }}>
         <Typography variant="subtitle2">
           {group.suggested_name ? `Probably ${group.suggested_name}` : "Probably the same person"}
         </Typography>
         <Chip size="small" label={`${members.length} photos`} />
-        <Tooltip title="How alike the least-similar pair in this group looks - the whole group is only as good as its weakest link">
+        <Tooltip title="How alike the two least-similar sets of photos looked when they were joined into this group - the whole group is only as good as its weakest link">
           <Chip size="small" variant="outlined" label={`${Math.round(group.confidence * 100)}%`} />
         </Tooltip>
-        <Button size="small" onClick={onSelectAll} disabled={disabled || allSelected} sx={{ ml: "auto" }}>
+        <Button size="small" onClick={() => onSelect(members)} disabled={disabled || allSelected} sx={{ ml: "auto" }}>
           {allSelected ? "All selected" : "Select all"}
         </Button>
       </Stack>
 
+      {/* A group is sub-groups joined on strong evidence, then joined to each
+          other because nothing better was left. Showing them apart is what
+          lets a reviewer take the ones that look right and leave the rest,
+          instead of hunting for a stranger among dozens of tiles. */}
       <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>
-        {members.map((player) => (
-          <UnidentifiedPlayerTile
-            key={player.stable_id}
-            player={player}
-            selected={selectedIds.has(player.stable_id)}
-            onSelect={() => !disabled && onToggle(player.stable_id)}
-            onPreview={() => onPreview(player)}
-          />
-        ))}
+        {rows.map(({ label, players }) => {
+          const rowSelected = players.every((p) => selectedIds.has(p.stable_id));
+          return (
+            <Box
+              key={players[0].stable_id}
+              sx={{
+                ...packedBlockSx(players.length, tileWidth, rows.length > 1 ? 20 : 0),
+                ...(rows.length > 1 && { p: 1, border: 1, borderColor: "divider", borderRadius: 1 }),
+              }}
+            >
+              {rows.length > 1 && (
+                <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 0.5, flexWrap: "wrap" }}>
+                  <Typography variant="caption" color="text.secondary">
+                    {label} · {players.length} {players.length === 1 ? "photo" : "photos"}
+                  </Typography>
+                  <Button size="small" onClick={() => onSelect(players)} disabled={disabled || rowSelected}>
+                    {rowSelected ? "Selected" : "Select these"}
+                  </Button>
+                </Stack>
+              )}
+              <Box sx={tileGridSx(tileWidth, players.length)}>
+                {players.map((player) => (
+                  <UnidentifiedPlayerTile
+                    key={player.stable_id}
+                    jobId={jobId}
+                    player={player}
+                    selected={selectedIds.has(player.stable_id)}
+                    onSelect={() => !disabled && onToggle(player.stable_id)}
+                    onPreview={() => onPreview(player)}
+                  />
+                ))}
+              </Box>
+            </Box>
+          );
+        })}
       </Box>
     </Card>
   );
@@ -342,11 +503,13 @@ function GroupSection({
   title,
   count,
   emptyHint,
+  tileWidth,
   children,
 }: {
   title: string;
   count: number;
   emptyHint: string;
+  tileWidth: number;
   children: React.ReactNode;
 }) {
   return (
@@ -360,7 +523,7 @@ function GroupSection({
           {emptyHint}
         </Typography>
       ) : (
-        <Box sx={{ display: "flex", flexWrap: "wrap", gap: 1 }}>{children}</Box>
+        <Box sx={tileGridSx(tileWidth, count)}>{children}</Box>
       )}
     </Box>
   );
@@ -368,8 +531,12 @@ function GroupSection({
 
 // Always rendered (not just once something's selected) so the controls
 // don't jump around - it just sits disabled/empty until 1+ tiles below are
-// selected.
+// selected. `completion` is the confirm/redo/reset-all cluster, floated to
+// the card's right edge so it shares this one box with Assign/Ignore instead
+// of taking a column of its own - that column is what used to keep the tiles
+// from using the full width of the page.
 function ResolvePanel({
+  jobId,
   selectedPlayers,
   roster,
   suggestedName,
@@ -379,7 +546,9 @@ function ResolvePanel({
   saving,
   disabled,
   error,
+  completion,
 }: {
+  jobId: string;
   selectedPlayers: Player[];
   roster: string[];
   // Pre-filled when the current selection is exactly one suggested group
@@ -391,6 +560,7 @@ function ResolvePanel({
   saving: boolean;
   disabled: boolean;
   error: string | null;
+  completion: React.ReactNode;
 }) {
   const [name, setName] = useState("");
   const hasSelection = selectedPlayers.length > 0;
@@ -408,14 +578,17 @@ function ResolvePanel({
   }, [hasSelection, suggestedName]);
 
   return (
-    <Card variant="outlined" sx={{ p: 2, mb: 2 }}>
-      <Stack direction="row" spacing={2} sx={{ alignItems: "center", flexWrap: "wrap" }}>
+    <Card variant="outlined" sx={{ p: 2, mb: 2, flexShrink: 0 }}>
+      {/* useFlexGap: plain Stack spacing is margins between siblings, which
+          would beat the completion cluster's own `ml: auto` below and leave
+          it hugging the previous control instead of the card's right edge. */}
+      <Stack direction="row" spacing={2} useFlexGap sx={{ alignItems: "center", flexWrap: "wrap" }}>
         {hasSelection ? (
           <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
             {visiblePlayers.map((p) => (
               <Tooltip key={p.stable_id} title={playerHoverLabel(p)}>
                 <Box sx={{ width: 40, height: 40, borderRadius: 1, overflow: "hidden", bgcolor: "action.hover", flexShrink: 0 }}>
-                  <PlayerThumbnail player={p} showIdentificationBox />
+                  <PlayerThumbnail jobId={jobId} player={p} showIdentificationBox />
                 </Box>
               </Tooltip>
             ))}
@@ -470,10 +643,12 @@ function ResolvePanel({
         </Button>
 
         {hasSelection && (
-          <IconButton size="small" onClick={onClearSelection} disabled={disabled || saving} sx={{ ml: "auto" }}>
+          <IconButton size="small" onClick={onClearSelection} disabled={disabled || saving} aria-label="Clear selection">
             <CloseIcon fontSize="small" />
           </IconButton>
         )}
+
+        <Box sx={{ ml: "auto" }}>{completion}</Box>
       </Stack>
 
       {saving && (
@@ -497,10 +672,17 @@ interface UnidentifiedPlayersSectionProps {
 }
 
 // The single-video player-naming screen, reached from the Setup tab's
-// Player Identification card. Detected players are always in exactly one
+// Player Identification card (the last link of the Court -> Scoring ->
+// Player chain, so the court and the sets are already confirmed by the time
+// anyone is here). Detected players are always in exactly one
 // of three groups - Unidentified, Identified, Ignored - and every
 // assign/ignore/undo action persists to the backend immediately (see
 // resolve() below), so nothing is lost if this page is left mid-review.
+//
+// Top to bottom: the controls card (naming, plus Confirm/Reset all floated
+// to its right), the set/side filter, then the only part that scrolls - the
+// tiles, sized to fit as many as possible in the space left (see
+// pickTileWidth/packedBlockSx).
 //
 // "Confirm Player Identification" - disabled until nothing's left
 // Unidentified - is what actually triggers the expensive reprocessing
@@ -525,6 +707,23 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
   const [confirming, setConfirming] = useState(false);
   const [redoDialogOpen, setRedoDialogOpen] = useState(false);
   const [redoing, setRedoing] = useState(false);
+
+  // Side/set filter (see SideSetFilter). Null means "don't narrow by this".
+  const [setOptions, setSetOptions] = useState<SetOption[]>([]);
+  const [filterSet, setFilterSet] = useState<number | null>(null);
+  const [filterSide, setFilterSide] = useState<CourtSide | null>(null);
+  const [sides, setSides] = useState<PlayerSidesOut | null>(null);
+  const [sidesError, setSidesError] = useState<string | null>(null);
+  const filterActive = filterSet !== null || filterSide !== null;
+  // Derived rather than its own flag: a filter that's on, with nothing back
+  // yet and no error, is by definition still loading - and can't get stuck
+  // "loading" if the filter is cleared mid-request.
+  const sidesLoading = filterActive && sides === null && sidesError === null;
+
+  // The tiles' scroller, held in state (not a ref) so the size observer picks
+  // it up once it mounts - it only exists after the players have loaded.
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const scrollSize = useElementSize(scrollEl);
 
   const refresh = () =>
     api.getPlayers(job.id).then((res) => {
@@ -551,25 +750,61 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
       .catch(() => undefined);
   }, []);
 
+  // The sets to pick from - just the set list out of the (already confirmed)
+  // scoring result, which is a couple of small JSON files. Best-effort: with
+  // none, the filter still offers the sides, over the whole video.
+  useEffect(() => {
+    let cancelled = false;
+    setSetOptions([]);
+    setFilterSet(null);
+    setFilterSide(null);
+    setSides(null);
+    api
+      .getScore(job.id)
+      .then((res) => {
+        if (cancelled) return;
+        setSetOptions((res.result?.sets ?? []).map((s) => ({ index: s.set_index, label: `Set ${s.set_index + 1}` })));
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [job.id]);
+
+  // Who stood on which side is only worked out once a reviewer actually picks
+  // a set or side - the server walks every tracked frame to answer it, which
+  // is wasted on a review that never filters. Fetched once, then reused for
+  // every later change of set/side (they're all just lookups into it).
+  useEffect(() => {
+    if (!filterActive || sides !== null) return;
+    let cancelled = false;
+    setSidesError(null);
+    api
+      .getPlayerSides(job.id)
+      .then((res) => !cancelled && setSides(res))
+      .catch((err) => !cancelled && setSidesError(err instanceof Error ? err.message : String(err)));
+    return () => {
+      cancelled = true;
+    };
+    // sides is deliberately not a dependency: it flips null -> data as a
+    // result of this very effect, and re-running then would only cancel it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filterActive, job.id]);
+
   if (players === null) {
     return (
-      <Stack direction={{ xs: "column", md: "row" }} spacing={3}>
-        <Box sx={{ flex: 1, minWidth: 0 }}>
-          <Skeleton variant="rounded" height={72} sx={{ mb: 2 }} />
-          <Stack spacing={3}>
-            {["Unidentified players", "Identified players", "Ignored players"].map((label) => (
-              <Box key={label}>
-                <Skeleton variant="text" width={160} sx={{ mb: 1 }} />
-                <CardTilesSkeleton width={PLAYER_TILE_WIDTH} height={PLAYER_TILE_HEIGHT} count={4} />
-              </Box>
-            ))}
-          </Stack>
-        </Box>
-        <Stack spacing={1.5} sx={{ width: 260, flexShrink: 0 }}>
-          <Skeleton variant="rounded" height={36} />
-          <Skeleton variant="rounded" height={36} />
+      <Box>
+        <Skeleton variant="rounded" height={72} sx={{ mb: 2 }} />
+        <Skeleton variant="rounded" height={132} sx={{ mb: 2 }} />
+        <Stack spacing={3}>
+          {["Unidentified players", "Identified players", "Ignored players"].map((label) => (
+            <Box key={label}>
+              <Skeleton variant="text" width={160} sx={{ mb: 1 }} />
+              <CardTilesSkeleton width={PLAYER_TILE_WIDTH} height={PLAYER_TILE_HEIGHT} count={4} />
+            </Box>
+          ))}
         </Stack>
-      </Stack>
+      </Box>
     );
   }
 
@@ -588,7 +823,7 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
           this video and the players will be here.
         </Alert>
         <Button variant="contained" onClick={() => navigate(`/game/setup/court-calibration?job=${job.id}`)}>
-          Go to court calibration
+          Go to Court Identification
         </Button>
       </Stack>
     );
@@ -598,24 +833,53 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
     return <Typography color="text.secondary">No players were detected in this video.</Typography>;
   }
 
+  // Everyone, whatever the side/set filter says - what confirming gates on and
+  // what every save sends back (ignoredIds in particular has to stay the
+  // full list, or saving one name while filtered would un-ignore the rest).
   const unidentified = players.filter((p) => !p.ignored && !p.name?.trim());
   const identified = players.filter((p) => !p.ignored && p.name?.trim());
   const ignoredPlayers = players.filter((p) => p.ignored);
   const ignoredIds = ignoredPlayers.map((p) => p.stable_id);
-  const selectedPlayers = unidentified.filter((p) => selectedIds.has(p.stable_id));
   const confirmDisabled = unidentified.length > 0;
+
+  // The side/set filter only narrows what's on screen. It's null (show
+  // everyone) both when no filter is set and while the server is still
+  // working out who stood where, so picking a set never blanks the page.
+  let allowedIds: Set<number> | null = null;
+  if (filterActive && sides) {
+    const allowed = new Set<number>();
+    for (const setSides of sides.sets) {
+      if (filterSet !== null && setSides.set_index !== filterSet) continue;
+      if (filterSide !== "b") setSides.a.forEach((id) => allowed.add(id));
+      if (filterSide !== "a") setSides.b.forEach((id) => allowed.add(id));
+    }
+    allowedIds = allowed;
+  }
+  const inFilter = (p: Player) => allowedIds === null || allowedIds.has(p.stable_id);
+  const shownUnidentified = unidentified.filter(inFilter);
+  const shownIdentified = identified.filter(inFilter);
+  const shownIgnored = ignoredPlayers.filter(inFilter);
+  const filtered = allowedIds !== null;
+  // Selection is cleared whenever the filter changes (see changeFilterSet/
+  // Side), and read from what's shown, so a name can never be assigned to a
+  // tile the reviewer can't see.
+  const selectedPlayers = shownUnidentified.filter((p) => selectedIds.has(p.stable_id));
 
   // Groups are resolved against the CURRENT unidentified tiles rather than
   // the stable_ids the backend grouped, so naming or ignoring part of a
   // group shrinks it here immediately (applyNamesUpdate never refetches)
   // and a group whose members have all been dealt with disappears on its
-  // own. A group with only one tile left is no longer a grouping.
-  const byStableId = new Map(unidentified.map((p) => [p.stable_id, p]));
+  // own. A group with only one tile left is no longer a grouping. The same
+  // narrowing is what makes a set/side filter cut a group down to the
+  // members that were on that side.
+  const byStableId = new Map(shownUnidentified.map((p) => [p.stable_id, p]));
   const suggestedGroups = candidateGroups
-    .map((group) => ({
-      group,
-      members: group.stable_ids.map((id) => byStableId.get(id)).filter((p): p is Player => p !== undefined),
-    }))
+    .map((group) => {
+      const parts = (group.parts?.length ? group.parts : [group.stable_ids])
+        .map((ids) => ids.map((id) => byStableId.get(id)).filter((p): p is Player => p !== undefined))
+        .filter((part) => part.length > 0);
+      return { group, parts, members: parts.flat() };
+    })
     .filter(({ members }) => members.length > 1);
   const groupedIds = new Set(suggestedGroups.flatMap(({ members }) => members.map((p) => p.stable_id)));
   // Only offer a group's name once its whole group is selected - a partial
@@ -626,7 +890,21 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
       ({ group, members }) =>
         group.suggested_name && members.every((p) => selectedIds.has(p.stable_id)),
     )?.group.suggested_name ?? null;
-  const ungrouped = unidentified.filter((p) => !groupedIds.has(p.stable_id));
+  const ungrouped = shownUnidentified.filter((p) => !groupedIds.has(p.stable_id));
+
+  // As large as the tiles can be while everything unidentified still fits on
+  // one screen, shrinking (down to a floor) as there get to be more of them.
+  const tileWidth = pickTileWidth(scrollSize.width, scrollSize.height, shownUnidentified.length, suggestedGroups.length);
+
+  function changeFilterSet(value: number | null) {
+    setFilterSet(value);
+    setSelectedIds(new Set());
+  }
+
+  function changeFilterSide(value: CourtSide | null) {
+    setFilterSide(value);
+    setSelectedIds(new Set());
+  }
 
   // Applies a /players/names response locally instead of re-fetching the
   // whole list (see resolve() below) - save_names/save_ignored on the
@@ -641,11 +919,20 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
     setPlayers((prev) =>
       prev === null
         ? prev
-        : prev.map((p) => ({
-            ...p,
-            name: result.names[String(p.stable_id)] ?? null,
-            ignored: result.ignored.includes(p.stable_id),
-          })),
+        : prev.map((p) => {
+            const ignored = result.ignored.includes(p.stable_id);
+            return {
+              ...p,
+              name: result.names[String(p.stable_id)] ?? null,
+              ignored,
+              // Mirrors players.list_players' own has_thumbnail rule
+              // (not ignored) rather than refetching to find out - an
+              // Ignore/undo would otherwise leave this pointing at a
+              // thumbnail URL the server has just started 404ing (or
+              // vice versa) until the next full page load.
+              has_thumbnail: !ignored,
+            };
+          }),
     );
   }
 
@@ -723,156 +1010,188 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
 
   const locked = confirmed || resolving || confirming;
 
-  return (
-    <Stack direction={{ xs: "column", md: "row" }} spacing={3} sx={{ position: "relative" }}>
-      <LockOverlay
-        active={confirmed}
-        label="Redo Player Identification to make changes"
-        onClick={() => setRedoDialogOpen(true)}
-      />
+  // Confirm/Redo and the destructive full reset, floated to the right of the
+  // same card Assign and Ignore live in (see ResolvePanel) - the "act on the
+  // whole review" set ScoreSection keeps together in its own card, kept here
+  // with the other controls so the players below get the full page width.
+  // Not covered by the lock overlay (that only sits over the tiles), so
+  // Redo stays clickable once confirmed.
+  const completion = (
+    <Stack direction="row" spacing={1.5} useFlexGap sx={{ alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
+      {!confirmed && confirmDisabled && (
+        <Typography variant="caption" color="warning.main" sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
+          <HelpOutlineIcon fontSize="inherit" /> {unidentified.length} still unidentified
+        </Typography>
+      )}
 
+      {confirmed ? (
+        <Button variant="contained" color="warning" startIcon={<RestartAltIcon />} onClick={() => setRedoDialogOpen(true)}>
+          Redo Player Identification
+        </Button>
+      ) : (
+        <Tooltip title={confirmDisabled ? "Every player needs a name or Ignore before confirming" : ""}>
+          <span>
+            <Button variant="contained" disabled={confirmDisabled || confirming} onClick={() => void handleConfirm()}>
+              {confirming ? "Confirming..." : "Confirm Player Identification"}
+            </Button>
+          </span>
+        </Tooltip>
+      )}
+
+      <RedoButton
+        label="Reset all players"
+        confirmTitle="Reset all players?"
+        confirmText={`This clears every player name and ignored flag set for "${job.original_filename}" and works out who the players are again from scratch, using the saved court to decide who was actually on it. The court calibration itself is kept. Stats, dashboard and video are reprocessed afterwards. This can't be undone.`}
+        onConfirm={onRedoPlayers}
+        disabled={locked}
+      />
+    </Stack>
+  );
+
+  return (
+    <Box sx={{ height: "100%", minHeight: 0, display: "flex", flexDirection: "column" }}>
       <PlayerFramePreview jobId={job.id} player={previewPlayer} onClose={() => setPreviewPlayer(null)} />
 
-      <Box sx={{ flex: 1, minWidth: 0 }}>
-        <ResolvePanel
-          selectedPlayers={selectedPlayers}
-          roster={roster}
-          suggestedName={selectedSuggestedName}
-          onAssign={handleAssign}
-          onIgnore={handleIgnore}
-          onClearSelection={() => {
-            setResolveError(null);
-            setSelectedIds(new Set());
-          }}
-          saving={resolving}
-          disabled={locked}
-          error={resolveError}
-        />
+      <ResolvePanel
+        jobId={job.id}
+        selectedPlayers={selectedPlayers}
+        roster={roster}
+        suggestedName={selectedSuggestedName}
+        onAssign={handleAssign}
+        onIgnore={handleIgnore}
+        onClearSelection={() => {
+          setResolveError(null);
+          setSelectedIds(new Set());
+        }}
+        saving={resolving}
+        disabled={locked}
+        error={resolveError}
+        completion={completion}
+      />
 
-        <Stack spacing={3}>
-          {suggestedGroups.length > 0 && (
-            <Box>
-              <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 1 }}>
-                <Typography variant="subtitle2">Suggested groups</Typography>
-                <Chip size="small" label={suggestedGroups.length} />
-                <Typography variant="caption" color="text.secondary">
-                  Photos that look like the same player - check them, then name the whole group at once
-                </Typography>
-              </Stack>
-              {suggestedGroups.map(({ group, members }) => (
-                <SuggestedGroupCard
-                  key={group.stable_ids.join("-")}
-                  group={group}
-                  members={members}
-                  selectedIds={selectedIds}
-                  onToggle={toggleSelected}
-                  onPreview={setPreviewPlayer}
-                  onSelectAll={() =>
-                    setSelectedIds((prev) => {
-                      const next = new Set(prev);
-                      members.forEach((p) => next.add(p.stable_id));
-                      return next;
-                    })
-                  }
+      <SideSetFilter
+        jobId={job.id}
+        setOptions={setOptions}
+        set={filterSet}
+        side={filterSide}
+        onSetChange={changeFilterSet}
+        onSideChange={changeFilterSide}
+        summary={
+          filtered ? `${shownUnidentified.length} of ${unidentified.length} unidentified players shown` : null
+        }
+        loading={sidesLoading}
+        error={filterActive ? sidesError : null}
+      />
+
+      {/* The one part of the page that scrolls - the controls above stay put.
+          Its measured size is what pickTileWidth fits the tiles to. The
+          overlay lives inside it (over the scrolled content, not over the
+          viewport) so a confirmed, locked review still scrolls. */}
+      <Box ref={setScrollEl} sx={{ flex: 1, minHeight: 0, overflowY: "auto" }}>
+        <Box sx={{ position: "relative" }}>
+          <LockOverlay
+            active={confirmed}
+            label="Redo Player Identification to make changes"
+            onClick={() => setRedoDialogOpen(true)}
+          />
+
+          <Stack spacing={3}>
+            {suggestedGroups.length > 0 && (
+              <Box>
+                <Stack direction="row" spacing={1} sx={{ alignItems: "center", mb: 1 }}>
+                  <Typography variant="subtitle2">Suggested groups</Typography>
+                  <Chip size="small" label={suggestedGroups.length} />
+                  <Typography variant="caption" color="text.secondary">
+                    Photos that look like the same player - check them, then name the whole group at once
+                  </Typography>
+                </Stack>
+                {/* Cards size themselves to their photo count and wrap, so
+                    the row fills with as many groups as fit. */}
+                <Box sx={{ display: "flex", flexWrap: "wrap", alignItems: "flex-start", gap: 1.5 }}>
+                  {suggestedGroups.map(({ group, parts }) => (
+                    <SuggestedGroupCard
+                      key={group.stable_ids.join("-")}
+                      jobId={job.id}
+                      group={group}
+                      parts={parts}
+                      tileWidth={tileWidth}
+                      selectedIds={selectedIds}
+                      onToggle={toggleSelected}
+                      onPreview={setPreviewPlayer}
+                      onSelect={(players) =>
+                        setSelectedIds((prev) => {
+                          const next = new Set(prev);
+                          players.forEach((p) => next.add(p.stable_id));
+                          return next;
+                        })
+                      }
+                      disabled={locked}
+                    />
+                  ))}
+                </Box>
+              </Box>
+            )}
+
+            <GroupSection
+              title={suggestedGroups.length > 0 ? "Other unidentified players" : "Unidentified players"}
+              count={ungrouped.length}
+              emptyHint={filtered ? "Nobody left to name on this side in this set." : "Nothing waiting to be named."}
+              tileWidth={tileWidth}
+            >
+              {ungrouped.map((player) => (
+                <UnidentifiedPlayerTile
+                  key={player.stable_id}
+                  jobId={job.id}
+                  player={player}
+                  selected={selectedIds.has(player.stable_id)}
+                  onSelect={() => !locked && toggleSelected(player.stable_id)}
+                  onPreview={() => setPreviewPlayer(player)}
+                />
+              ))}
+            </GroupSection>
+
+            <GroupSection
+              title="Identified players"
+              count={shownIdentified.length}
+              emptyHint={filtered ? "Nobody named on this side in this set." : "Nobody's been named yet."}
+              tileWidth={tileWidth}
+            >
+              {shownIdentified.map((player) => (
+                <ResolvedPlayerTile
+                  key={player.stable_id}
+                  jobId={job.id}
+                  player={player}
+                  label={player.name ?? ""}
+                  undoTooltip="Send back to Unidentified"
+                  onUndo={() => handleUnName(player.stable_id)}
+                  onPreview={() => setPreviewPlayer(player)}
                   disabled={locked}
                 />
               ))}
-            </Box>
-          )}
+            </GroupSection>
 
-          <GroupSection
-            title={suggestedGroups.length > 0 ? "Other unidentified players" : "Unidentified players"}
-            count={ungrouped.length}
-            emptyHint="Nothing waiting to be named."
-          >
-            {ungrouped.map((player) => (
-              <UnidentifiedPlayerTile
-                key={player.stable_id}
-                player={player}
-                selected={selectedIds.has(player.stable_id)}
-                onSelect={() => !locked && toggleSelected(player.stable_id)}
-                onPreview={() => setPreviewPlayer(player)}
-              />
-            ))}
-          </GroupSection>
-
-          <GroupSection title="Identified players" count={identified.length} emptyHint="Nobody's been named yet.">
-            {identified.map((player) => (
-              <ResolvedPlayerTile
-                key={player.stable_id}
-                player={player}
-                label={player.name ?? ""}
-                undoTooltip="Send back to Unidentified"
-                onUndo={() => handleUnName(player.stable_id)}
-                onPreview={() => setPreviewPlayer(player)}
-                disabled={locked}
-              />
-            ))}
-          </GroupSection>
-
-          <GroupSection title="Ignored players" count={ignoredPlayers.length} emptyHint="Nobody's been ignored.">
-            {ignoredPlayers.map((player) => (
-              <ResolvedPlayerTile
-                key={player.stable_id}
-                player={player}
-                label="Ignored"
-                undoTooltip="Send back to Unidentified"
-                onUndo={() => handleUnIgnore(player.stable_id)}
-                onPreview={() => setPreviewPlayer(player)}
-                disabled={locked}
-              />
-            ))}
-          </GroupSection>
-        </Stack>
+            <GroupSection
+              title="Ignored players"
+              count={shownIgnored.length}
+              emptyHint={filtered ? "Nobody ignored on this side in this set." : "Nobody's been ignored."}
+              tileWidth={tileWidth}
+            >
+              {shownIgnored.map((player) => (
+                <ResolvedPlayerTile
+                  key={player.stable_id}
+                  jobId={job.id}
+                  player={player}
+                  label="Ignored"
+                  undoTooltip="Send back to Unidentified"
+                  onUndo={() => handleUnIgnore(player.stable_id)}
+                  onPreview={() => setPreviewPlayer(player)}
+                  disabled={locked}
+                />
+              ))}
+            </GroupSection>
+          </Stack>
+        </Box>
       </Box>
-
-      {/* Confirm/Redo + the destructive full reset live in their own
-          right-hand column rather than inline with the groups - the same
-          "act on the whole review" action set ScoreSection keeps together
-          in its own card, just on this page's right side instead. */}
-      <Stack spacing={1.5} sx={{ width: 260, flexShrink: 0 }}>
-        {confirmed ? (
-          <Button
-            variant="contained"
-            color="warning"
-            startIcon={<RestartAltIcon />}
-            fullWidth
-            onClick={() => setRedoDialogOpen(true)}
-          >
-            Redo Player Identification
-          </Button>
-        ) : (
-          <>
-            <Tooltip title={confirmDisabled ? "Every player needs a name or Ignore before confirming" : ""}>
-              <span style={{ display: "block" }}>
-                <Button
-                  variant="contained"
-                  fullWidth
-                  disabled={confirmDisabled || confirming}
-                  onClick={() => void handleConfirm()}
-                >
-                  {confirming ? "Confirming..." : "Confirm Player Identification"}
-                </Button>
-              </span>
-            </Tooltip>
-            {confirmDisabled && (
-              <Typography variant="caption" color="warning.main" sx={{ display: "flex", alignItems: "center", gap: 0.5 }}>
-                <HelpOutlineIcon fontSize="inherit" /> {unidentified.length} still unidentified - resolve everyone
-                before confirming.
-              </Typography>
-            )}
-          </>
-        )}
-
-        <RedoButton
-          label="Reset all players"
-          confirmTitle="Reset all players?"
-          confirmText={`This clears every player name and ignored flag set for "${job.original_filename}" and works out who the players are again from scratch, using the saved court to decide who was actually on it. The court calibration itself is kept. Stats, dashboard and video are reprocessed afterwards. This can't be undone.`}
-          onConfirm={onRedoPlayers}
-          disabled={locked}
-          fullWidth
-        />
-      </Stack>
 
       <Dialog open={redoDialogOpen} onClose={() => (redoing ? undefined : setRedoDialogOpen(false))}>
         <DialogTitle>Redo player identification?</DialogTitle>
@@ -891,6 +1210,6 @@ export function UnidentifiedPlayersSection({ job, onJobUpdated, onRedoPlayers }:
           </Button>
         </DialogActions>
       </Dialog>
-    </Stack>
+    </Box>
   );
 }

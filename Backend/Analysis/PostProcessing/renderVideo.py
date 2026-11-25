@@ -1,7 +1,10 @@
+import functools
 import json
+import subprocess
 from pathlib import Path
 
 import cv2
+import imageio_ffmpeg
 import numpy as np
 
 BALL_SPEED_LOG_NAME = "ball_speed.json"
@@ -29,6 +32,18 @@ MINIMAP_MARGIN_PX = 16
 COURT_LENGTH_M = 18.0
 COURT_WIDTH_M = 9.0
 
+# Same "shell out to a bundled real ffmpeg for H.264" fix as transcode.py's
+# own module docstring describes, applied here too - cv2.VideoWriter's mp4v
+# path is a slow, single-threaded software encoder that was the actual
+# bottleneck rendering a 4K annotated video (observed: ~70 minutes to render
+# 55 minutes of 4K footage, i.e. slower than real time, almost entirely
+# spent in VideoWriter.write rather than the drawing calls above it), and -
+# same as transcode.py found - produces a codec browsers don't reliably play
+# back either. libx264's veryfast preset is both dramatically faster
+# (multi-threaded, hardware-friendly) and genuinely browser-playable.
+RENDER_CRF = 23
+RENDER_PRESET = "veryfast"
+
 
 def _load_json(path, default):
     if not path.exists():
@@ -39,6 +54,12 @@ def _load_json(path, default):
         return json.load(f)
 
 
+# Deterministic per-stable_id colour - same result every call for a given
+# id, so this is cached rather than reseeding a fresh Generator (real
+# construction/seeding overhead, not free) on every single player, every
+# single frame - one of a few small per-frame costs on top of the encoder
+# switch above (see RENDER_PRESET's comment).
+@functools.lru_cache(maxsize=None)
 def identity_colour(stable_id):
     rng = np.random.default_rng(stable_id * 9781)
     return tuple(int(c) for c in rng.integers(60, 255, size=3))
@@ -176,7 +197,7 @@ def renderAnnotatedVideo(video_path, output_path):
 
     ball_by_frame = {e["frame_idx"]: e for e in ball_entries}
     players_by_frame = {f["frame_idx"]: f["players"] for f in player_frames}
-    rallies = status.get("rallies", [])
+    rallies = sorted(status.get("rallies", []), key=lambda r: r["start_frame"])
     actions = sorted(actions, key=lambda a: a["frame_idx"])
 
     cap = cv2.VideoCapture(str(video_path))
@@ -186,12 +207,24 @@ def renderAnnotatedVideo(video_path, output_path):
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
     video_file = str(output_path / ANNOTATED_VIDEO_NAME)
-    writer = cv2.VideoWriter(video_file, cv2.VideoWriter_fourcc(*"mp4v"), fps,
-                              (frame_width, frame_height))
+    ffmpeg_proc = subprocess.Popen(
+        [
+            imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-hide_banner", "-loglevel", "error", "-nostats",
+            # Raw BGR frames piped in over stdin, exactly as cv2 hands them
+            # back from cap.read() - no intermediate encode/decode.
+            "-f", "rawvideo", "-vcodec", "rawvideo", "-pix_fmt", "bgr24",
+            "-s", f"{frame_width}x{frame_height}", "-r", str(fps), "-i", "-",
+            "-an", "-c:v", "libx264", "-preset", RENDER_PRESET, "-crf", str(RENDER_CRF),
+            "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            video_file,
+        ],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+    )
 
     pixel_trail = []
     court_trail = []
     action_cursor = 0
+    rally_cursor = 0
     frame_idx = 0
 
     while True:
@@ -229,8 +262,18 @@ def renderAnnotatedVideo(video_path, output_path):
         draw_ball(frame, pixel_trail, current_ball)
         draw_players(frame, players_by_frame.get(frame_idx, []))
 
-        rally = next((r for r in rallies if r["start_frame"] <= frame_idx <= r["end_frame"]), None)
-        draw_rally_status(frame, rally["rally_index"] if rally is not None else None)
+        # frame_idx only ever increases, so once a rally's end_frame is
+        # behind us it's behind us for good - advancing a cursor instead of
+        # rescanning the whole list from the start avoids an O(rallies)
+        # scan on every single frame (same idea as action_cursor below).
+        while rally_cursor < len(rallies) and rallies[rally_cursor]["end_frame"] < frame_idx:
+            rally_cursor += 1
+        current_rally = (
+            rallies[rally_cursor]
+            if rally_cursor < len(rallies) and rallies[rally_cursor]["start_frame"] <= frame_idx
+            else None
+        )
+        draw_rally_status(frame, current_rally["rally_index"] if current_rally is not None else None)
 
         while action_cursor < len(actions) and actions[action_cursor]["frame_idx"] < frame_idx:
             action_cursor += 1
@@ -244,7 +287,13 @@ def renderAnnotatedVideo(video_path, output_path):
 
         draw_court_minimap(frame, court_trail)
 
-        writer.write(frame)
+        try:
+            ffmpeg_proc.stdin.write(frame.tobytes())
+        except BrokenPipeError:
+            # ffmpeg has already died - stop feeding it and fall through to
+            # the returncode check below, which raises with its real stderr
+            # instead of just this generic pipe error.
+            break
 
         if frame_idx % 500 == 0:
             print(f"Rendering frame {frame_idx}/{total_frames}...")
@@ -252,6 +301,16 @@ def renderAnnotatedVideo(video_path, output_path):
         frame_idx += 1
 
     cap.release()
-    writer.release()
+    try:
+        ffmpeg_proc.stdin.close()
+    except BrokenPipeError:
+        pass
+    ffmpeg_proc.wait()
+
+    if ffmpeg_proc.returncode != 0:
+        stderr = ffmpeg_proc.stderr.read().decode(errors="replace") if ffmpeg_proc.stderr else ""
+        raise RuntimeError(
+            f"ffmpeg failed while rendering the annotated video (exit {ffmpeg_proc.returncode}): {stderr[-2000:]}"
+        )
 
     print(f"Annotated analysis video saved: {video_file}")

@@ -55,6 +55,22 @@ class JobOut(BaseModel):
     # before then.
     needs_player_id: bool = False
     needs_scoring_review: bool = False
+    # Whether the user has explicitly confirmed scoring - unlike
+    # needs_scoring_review (False whenever there's simply nothing to review
+    # yet), this is only True once a real result has been signed off. The
+    # Setup tab locks Player Identification behind it, since Player
+    # Identification uses the confirmed sets (see players_router.get_sides).
+    scoring_confirmed: bool = False
+    # Whether court calibration has been confirmed (see calibration.
+    # is_confirmed) - False both when nothing's been calibrated yet AND when
+    # a calibration exists but is still an unreviewed suggestion (e.g. from
+    # calibration_router.auto_detect). The Setup tab is a strict chain -
+    # Court Identification, then Scoring Identification, then Player
+    # Identification - and this gates the second step: scoring and player
+    # positions both depend on the court boundary, so reviewing calibration
+    # first avoids doing that work twice against a boundary that's about to
+    # change.
+    court_calibration_confirmed: bool = False
     winner_team_name: Optional[str] = None
     # The other registered team's name, when scoring is configured with two
     # named teams and a winner has been determined - None if there's no
@@ -81,13 +97,16 @@ class PlayerOut(BaseModel):
     stable_id: int
     name: Optional[str] = None
     appearances: int
-    thumbnail_base64: Optional[str] = None
-    # Only set when the chosen thumbnail frame has another player's box
-    # crowding into the crop (see players._has_conflict) - the same crop
-    # with a white highlight box around the actual subject, so the
-    # player-identification page (the only place this is ever shown) can
-    # tell a human which of two people in frame is being named.
-    identification_thumbnail_base64: Optional[str] = None
+    # Whether GET .../players/{stable_id}/thumbnail will actually return an
+    # image for this player - false only for ignored detections, which
+    # deliberately never get one (see players.list_players). The image
+    # itself is never embedded here: decoding it is a video seek, and doing
+    # that for every detection before this response could return at all is
+    # what used to make the identification page slow to even paint. A tile
+    # instead points its <img loading="lazy"> straight at that endpoint, so
+    # only the photos actually on screen cost a seek, and the browser
+    # decides when.
+    has_thumbnail: bool = True
     thumbnail_frame_idx: Optional[int] = None
     thumbnail_timestamp_s: Optional[float] = None
     ignored: bool = False
@@ -103,6 +122,11 @@ class CandidateGroupOut(BaseModel):
     # Detections the appearance model thinks are all the same person, to be
     # named in one go - see players.build_candidate_groups.
     stable_ids: list[int]
+    # The same members split into the sub-groups that were joined on strong
+    # evidence (each is a set of detections very likely to be one person); the
+    # group is those sub-groups joined further because nothing better was left.
+    # One part when the whole group was strong.
+    parts: list[list[int]] = []
     # The weakest link holding the group together, not the strongest.
     confidence: float
     # Set when some member is already named, which makes that name the
@@ -122,6 +146,19 @@ class PlayersListOut(BaseModel):
     # Whether the user has explicitly signed off on this video's player
     # identification - see players.load_player_confirmed.
     confirmed: bool = False
+
+
+class SetSidesOut(BaseModel):
+    set_index: int
+    # Raw stable_ids that spent this set on the half of the court with court
+    # x < the net (a) / on the other half (b) - see score.player_sides_per_set.
+    a: list[int] = []
+    b: list[int] = []
+
+
+class PlayerSidesOut(BaseModel):
+    job_id: str
+    sets: list[SetSidesOut]
 
 
 class PlayerConfirmIn(BaseModel):
@@ -224,6 +261,16 @@ class CalibrationPointsOut(BaseModel):
 
 class CalibrationConfirmIn(BaseModel):
     confirmed: bool
+
+
+class CalibrationAutoDetectOut(CalibrationPointsOut):
+    # Per-point model confidence (0-1), keyed by the same names as `points`
+    # in court.json (middle_left/middle_right/far_left/far_right) - see
+    # court_autocalibration.py's module docstring for why this alone isn't
+    # a reliable "trust this point" signal (a wrong baseline point can still
+    # score high), but it's still worth surfacing so the frontend can at
+    # least flag an obviously low-confidence point for extra scrutiny.
+    confidences: dict[str, float]
 
 
 class WarmupConfigOut(BaseModel):
@@ -495,20 +542,10 @@ class ScoreConfigOut(BaseModel):
     method: str = "none"
     team_x_id: Optional[str] = None
     team_y_id: Optional[str] = None
-    ocr_region: Optional[dict] = None
-    # Only meaningful for method "ocr": whether the left-to-right digit
-    # order read from the marked region should be flipped before being
-    # treated as (geometric side A, geometric side B) - see score_cv.py's
-    # module docstring for the "sideline view" assumption this corrects
-    # for when the camera/region has the two sides mirrored.
-    cv_reverse_direction: bool = False
     # Only meaningful for method "automatic" - see score.DEFAULT_CONFIG's
     # comments for both.
     invert_side: bool = False
     match_alternating_sides: bool = True
-    # Minimum easyocr confidence (0-1) a digit-run detection needs before
-    # score_cv counts it - see score.DEFAULT_CONFIG's docstring.
-    ocr_min_confidence: float = 0.0
     compute_status: str = "idle"
     compute_error: Optional[str] = None
     # Whether the user has explicitly signed off on the scoring shown in
@@ -520,45 +557,12 @@ class ScoreConfigIn(BaseModel):
     method: str
     team_x_id: Optional[str] = None
     team_y_id: Optional[str] = None
-    ocr_region: Optional[dict] = None
-    cv_reverse_direction: bool = False
     invert_side: bool = False
     match_alternating_sides: bool = True
-    ocr_min_confidence: float = 0.0
 
 
 class ScoreConfirmIn(BaseModel):
     confirmed: bool
-
-
-class OcrRegionIn(BaseModel):
-    x: float
-    y: float
-    width: float
-    height: float
-
-
-class ScoreRegionTestIn(BaseModel):
-    t: float
-    region: OcrRegionIn
-    min_confidence: float = 0.0
-
-
-class OcrDetectionOut(BaseModel):
-    text: str
-    confidence: float
-
-
-class ScoreRegionTestOut(BaseModel):
-    left: Optional[int] = None
-    left_confidence: Optional[float] = None
-    right: Optional[int] = None
-    right_confidence: Optional[float] = None
-    # Every raw OCR detection in the crop, not just the two digit runs
-    # picked out as left/right - lets a human see what the model actually
-    # saw (a misread digit, a stray label, nothing at all) even when
-    # left/right come back None.
-    detections: list[OcrDetectionOut] = []
 
 
 class SetOut(BaseModel):
@@ -572,12 +576,6 @@ class RallyWinnerOut(BaseModel):
     set_index: int
     winner: Optional[str] = None
     confidence: str = "manual"
-    # The raw digits the Computer Vision method actually read for this
-    # rally, if any - saved as a reference only (see score_cv.py's module
-    # docstring); winner/confidence above never depend on these being
-    # present. Always None for manual/automatic-method rallies.
-    cv_left: Optional[int] = None
-    cv_right: Optional[int] = None
 
 
 class RallyWinnerIn(BaseModel):
@@ -599,6 +597,11 @@ class SetBoundaryIn(BaseModel):
 class ScoreResultOut(BaseModel):
     sets: list[SetOut] = []
     rallies: list[RallyWinnerOut] = []
+    # True when the last automatic run had no named players to tell which team
+    # is on which side, so it ASSUMED team 1 started on the first side and
+    # teams swap each set - see score.compute_automatic. The winners are then
+    # only as good as that guess, which "Invert side" flips.
+    sides_assumed: bool = False
 
 
 class ScoreOut(BaseModel):
@@ -771,9 +774,13 @@ class PlayerProfileOut(BaseModel):
 
 class PlayerProfileSummaryOut(BaseModel):
     """The lightweight slice PlayersPage's grid needs - no per-game
-    breakdown, radar, or quality, just enough to render a card."""
+    breakdown, radar, or quality, just enough to render a card. The photo is
+    not inlined: thumbnail_job_id/thumbnail_stable_id name the per-job
+    thumbnail endpoint the card's lazy <img> should load, or are both None
+    when no game with a source video still on disk has this player."""
     name: str
-    thumbnail_base64: Optional[str] = None
+    thumbnail_job_id: Optional[str] = None
+    thumbnail_stable_id: Optional[int] = None
     total_hits: int
     rallies_participated: int
     game_count: int

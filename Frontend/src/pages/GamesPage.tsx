@@ -157,7 +157,13 @@ const SORT_OPTIONS: { value: SortBy; label: string }[] = [
 ];
 
 function isIncomplete(job: Job): boolean {
-  return job.status !== "complete" || job.needs_player_id || job.needs_scoring_review;
+  // Same three setup steps GameGrid's "Setup needed" chip counts.
+  return (
+    job.status !== "complete" ||
+    !job.court_calibration_confirmed ||
+    !job.scoring_confirmed ||
+    job.needs_player_id
+  );
 }
 
 // Wins/Losses sort follows whatever the Team filter is currently set to -

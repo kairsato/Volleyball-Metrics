@@ -88,16 +88,20 @@ def _job_out(job: Job) -> JobOut:
 
     needs_player_id = False
     needs_scoring_review = False
+    scoring_confirmed = False
     winner_team_name = None
     loser_team_name = None
     warmup_confirmed = False
     warmup_start_s = None
     warmup_end_s = None
+    court_calibration_confirmed = False
     if job.status == STATUS_COMPLETE:
         output_path = config.output_dir(job.id)
+        court_calibration_confirmed = calibration.is_confirmed(output_path)
         needs_player_id = _needs_player_id(output_path)
         summary = score.compute_summary(output_path)
         needs_scoring_review = summary["needs_review"]
+        scoring_confirmed = summary["confirmed"]
         winner_team_name = summary["winner_team_name"]
         loser_team_name = summary["loser_team_name"]
 
@@ -110,6 +114,8 @@ def _job_out(job: Job) -> JobOut:
         **job.as_dict(),
         needs_player_id=needs_player_id,
         needs_scoring_review=needs_scoring_review,
+        scoring_confirmed=scoring_confirmed,
+        court_calibration_confirmed=court_calibration_confirmed,
         winner_team_name=winner_team_name,
         loser_team_name=loser_team_name,
         warmup_confirmed=warmup_confirmed,

@@ -29,7 +29,10 @@ interface IdentifiedPlayer {
 function toIdentifiedPlayer(p: PlayerProfileSummary): IdentifiedPlayer {
   return {
     name: p.name,
-    thumbnails: p.thumbnail_base64 ? [p.thumbnail_base64] : [],
+    thumbnails:
+      p.thumbnail_job_id !== null && p.thumbnail_stable_id !== null
+        ? [api.playerThumbnailUrl(p.thumbnail_job_id, p.thumbnail_stable_id)]
+        : [],
     totalHits: p.total_hits,
     ralliesParticipated: p.rallies_participated,
     gameCount: p.game_count,
@@ -144,10 +147,11 @@ function AddPlayerDialog({
 // at. Naming/merging/ignoring still-unidentified detections happens on
 // that per-game Setup page now, not here.
 //
-// Backed entirely by Backend/API/player_profiles.py's persisted store
-// (api.getPlayerProfiles()) - one fast request instead of the
+// One request (api.getPlayerProfiles()) for names and totals, summed
+// server-side straight from each game's small player_stats.json - not the
 // getResults+getPlayers-per-completed-job aggregation this page used to do
-// client-side on every visit.
+// client-side on every visit. Photos aren't part of it: each card's <img
+// loading="lazy"> loads its own from the per-job thumbnail endpoint.
 export function PlayersPage() {
   const [players, setPlayers] = useState<IdentifiedPlayer[] | null>(null);
   const [roster, setRoster] = useState<string[]>([]);

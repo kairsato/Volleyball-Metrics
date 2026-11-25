@@ -185,10 +185,20 @@ def merge_segments(job_id: str, segments: list[dict]) -> None:
             })
 
         for entry in ball_speed:
+            # ball_speed entries have no timestamp_s of their own (see
+            # _rebase_dense_log's docstring above) - only derive one from
+            # frame_idx/fps here too, the same fallback the warmup-trim path
+            # above already uses, rather than assuming every entry already
+            # has one. Without this, any multi-segment job whose segments
+            # don't happen to have an active warmup period (so
+            # _rebase_dense_log's own rewrite never ran) hits a bare
+            # KeyError here and the whole job fails right after action
+            # detection - exactly what happened to job e3d3b0f98b5a.
+            timestamp_s = entry.get("timestamp_s", entry["frame_idx"] / fps)
             merged_ball_speed.append({
                 **entry,
                 "frame_idx": len(merged_ball_speed),
-                "timestamp_s": entry["timestamp_s"] + cumulative_offset_s,
+                "timestamp_s": timestamp_s + cumulative_offset_s,
             })
 
         for frame in player_positions:

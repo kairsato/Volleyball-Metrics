@@ -2,6 +2,7 @@ import type {
   ActionQualityOut,
   AuthStatus,
   BallTrajectory,
+  CalibrationAutoDetectOut,
   CalibrationPointsOut,
   Captcha,
   GameStatusOut,
@@ -12,10 +13,10 @@ import type {
   Job,
   MatchupOut,
   NamesUpdateOut,
-  OcrRegion,
   Point,
   PlayerProfile,
   PlayerProfilesOut,
+  PlayerSidesOut,
   PlayersListOut,
   PlayerTrajectory,
   QualitiesOut,
@@ -24,7 +25,6 @@ import type {
   ScoreConfig,
   ScoreMethod,
   ScoreOut,
-  ScoreRegionTestResult,
   ScoreResult,
   ShareStatus,
   SuggestedPassword,
@@ -237,15 +237,50 @@ export const api = {
     });
   },
 
+  // Runs the trained court-keypoint model against this job's calibration
+  // frame and saves whatever it finds as an unconfirmed starting
+  // suggestion - see calibration_router.auto_detect. Throws (via
+  // handleErrorResponse) with a plain-language message when the model
+  // finds no court at all in the frame.
+  autoDetectCalibration(jobId: string): Promise<CalibrationAutoDetectOut> {
+    return request<CalibrationAutoDetectOut>(`/api/jobs/${jobId}/calibration/auto`, { method: "POST" });
+  },
+
   // The whole frame one player's thumbnail was cut from, boxed - an <img>
   // src rather than a fetch, so the browser only pays the server's video
   // seek for the player a reviewer actually opens, and caches it after.
+  // Needs API_BASE/withAuthQuery same as every other <img>/<video> src
+  // getter here (dashboardUrl, videoUrl, sourceVideoUrl) - a bare relative
+  // path resolves against whatever origin the page itself loaded from,
+  // which is the Vite dev server (5173) rather than the API (8000) in the
+  // standard local dev setup, and carries no auth token once Share/login
+  // is on - either way the image 404s/401s and just shows broken.
   playerFrameUrl(jobId: string, stableId: number): string {
-    return `/api/jobs/${jobId}/players/${stableId}/frame`;
+    return withAuthQuery(`${API_BASE}/api/jobs/${jobId}/players/${stableId}/frame`);
+  },
+
+  // A single player's photo - an <img loading="lazy"> src rather than a
+  // fetch, same reasoning as playerFrameUrl above: GET /players only ever
+  // returns metadata now (see players.list_players), so this is what
+  // actually costs the video seek, and only for whichever tiles the
+  // browser decides are worth loading. identification=true asks for the
+  // spotlighted variant used on the still-unidentified tiles; the server
+  // transparently falls back to the plain crop when there's nothing to
+  // spotlight, so callers never need to know in advance which one exists.
+  playerThumbnailUrl(jobId: string, stableId: number, identification = false): string {
+    const suffix = identification ? "?identification=true" : "";
+    return withAuthQuery(`${API_BASE}/api/jobs/${jobId}/players/${stableId}/thumbnail${suffix}`);
   },
 
   getPlayers(jobId: string): Promise<PlayersListOut> {
     return request<PlayersListOut>(`/api/jobs/${jobId}/players`);
+  },
+
+  // Which half of the court every detection was on, set by set - fetched only
+  // once a reviewer picks a set/side to filter by, since the server has to
+  // walk every tracked frame to answer it (see players_router.get_sides).
+  getPlayerSides(jobId: string): Promise<PlayerSidesOut> {
+    return request<PlayerSidesOut>(`/api/jobs/${jobId}/players/sides`);
   },
 
   updateNames(jobId: string, names: Record<string, string>, ignored: number[] = []): Promise<NamesUpdateOut> {
@@ -352,14 +387,6 @@ export const api = {
     return request<PlayerProfile>(`/api/players/${encodeURIComponent(name)}/profile`);
   },
 
-  async getScoreFrame(jobId: string, timestampS?: number): Promise<string> {
-    const query = timestampS !== undefined ? `?t=${timestampS}` : "";
-    const res = await fetch(`${API_BASE}/api/jobs/${jobId}/score/frame${query}`, { headers: authHeaders() });
-    if (!res.ok) await handleErrorResponse(res);
-    const blob = await res.blob();
-    return URL.createObjectURL(blob);
-  },
-
   getScore(jobId: string): Promise<ScoreOut> {
     return request<ScoreOut>(`/api/jobs/${jobId}/score`);
   },
@@ -369,11 +396,8 @@ export const api = {
     method: ScoreMethod,
     teamXId: string | null,
     teamYId: string | null,
-    ocrRegion: OcrRegion | null,
-    cvReverseDirection: boolean,
     invertSide: boolean,
     matchAlternatingSides: boolean,
-    ocrMinConfidence: number,
   ): Promise<ScoreConfig> {
     return request<ScoreConfig>(`/api/jobs/${jobId}/score/config`, {
       method: "PUT",
@@ -382,11 +406,8 @@ export const api = {
         method,
         team_x_id: teamXId,
         team_y_id: teamYId,
-        ocr_region: ocrRegion,
-        cv_reverse_direction: cvReverseDirection,
         invert_side: invertSide,
         match_alternating_sides: matchAlternatingSides,
-        ocr_min_confidence: ocrMinConfidence,
       }),
     });
   },
@@ -396,19 +417,6 @@ export const api = {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ confirmed }),
-    });
-  },
-
-  testScoreRegion(
-    jobId: string,
-    timestampS: number,
-    region: OcrRegion,
-    minConfidence: number,
-  ): Promise<ScoreRegionTestResult> {
-    return request<ScoreRegionTestResult>(`/api/jobs/${jobId}/score/test-region`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ t: timestampS, region, min_confidence: minConfidence }),
     });
   },
 

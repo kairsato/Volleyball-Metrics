@@ -2,10 +2,9 @@ import threading
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException
-from fastapi.responses import Response
 
 from .. import config
-from ..services import calibration, player_profiles, score
+from ..services import player_profiles, score
 from ..jobs import store
 from ..schemas import (
     RallyWinnerIn,
@@ -14,8 +13,6 @@ from ..schemas import (
     ScoreConfigOut,
     ScoreConfirmIn,
     ScoreOut,
-    ScoreRegionTestIn,
-    ScoreRegionTestOut,
     ScoreResultOut,
     SetBoundaryIn,
 )
@@ -54,43 +51,6 @@ async def get_score(job_id: str):
     )
 
 
-@router.get("/frame")
-async def get_frame(job_id: str, t: Optional[float] = None):
-    _require_job(job_id)
-    video_path = config.find_input_video(job_id)
-    if video_path is None:
-        raise HTTPException(status_code=404, detail="No uploaded video found for this job")
-
-    try:
-        jpeg_bytes, _, _ = calibration.read_calibration_frame(video_path, timestamp_s=t)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    return Response(content=jpeg_bytes, media_type="image/jpeg")
-
-
-# A plain (non-async) def, unlike every other route here - FastAPI runs a
-# sync route in its worker thread pool rather than the main event loop, and
-# OCR inference (easyocr, first call also lazily loads the model) is slow
-# and CPU/GPU-bound enough that running it inline in an async route would
-# stall every other request on this server for the duration.
-@router.post("/test-region", response_model=ScoreRegionTestOut)
-def test_region(job_id: str, body: ScoreRegionTestIn):
-    _require_job(job_id)
-    video_path = config.find_input_video(job_id)
-    if video_path is None:
-        raise HTTPException(status_code=404, detail="No uploaded video found for this job")
-
-    from ..services import score_cv  # lazy - pulls in easyocr/torch, not needed unless OCR is actually used
-
-    try:
-        result = score_cv.test_region(video_path, body.t, body.region.model_dump(), body.min_confidence)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
-    return ScoreRegionTestOut(**result)
-
-
 @router.put("/config", response_model=ScoreConfigOut)
 async def set_config(job_id: str, body: ScoreConfigIn):
     _require_job(job_id)
@@ -124,10 +84,6 @@ def _run_compute(job_id: str, method: str, rally_range: Optional[tuple[int, int]
         try:
             if method == "automatic":
                 score.compute_automatic(output_path, rally_range=rally_range)
-            elif method == "ocr":
-                from ..services import score_cv
-
-                score_cv.compute_cv(output_path, config.find_input_video(job_id), rally_range=rally_range)
             score.save_config(output_path, {"compute_status": "done", "compute_error": None})
         except Exception as exc:  # noqa: BLE001 - surfaced to the UI, not swallowed
             score.save_config(output_path, {"compute_status": "error", "compute_error": str(exc)})
@@ -152,8 +108,8 @@ async def compute(job_id: str, body: ScoreComputeIn = ScoreComputeIn()):
     output_path = config.output_dir(job_id)
     cfg = score.load_config(output_path)
 
-    if cfg["method"] not in ("automatic", "ocr"):
-        raise HTTPException(status_code=409, detail="Only the Heuristic or Computer Vision method can be computed")
+    if cfg["method"] != "automatic":
+        raise HTTPException(status_code=409, detail="Only the Heuristic method can be computed")
 
     rally_range = score.resolve_rally_range(output_path, body.range_type, body.range_start, body.range_end)
 

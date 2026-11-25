@@ -194,9 +194,7 @@ Every fine-tuned model below is a **YOLO-format** dataset merged from one or mor
 - Similarly-dressed teammates (same kit) are the main failure mode for pure appearance matching — this is what pushed the swap from a generic ImageNet classifier to Ultralytics' dedicated person-ReID encoder.
 - No formal offline tracking benchmark yet (e.g. MOTA/IDF1 against hand-labeled ground truth); track-merge heuristics were instead tuned empirically against real match footage.
 
-</details>
-
-
+</details> 
 
 ## Getting started
 

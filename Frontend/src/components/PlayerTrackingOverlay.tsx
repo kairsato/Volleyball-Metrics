@@ -23,7 +23,11 @@ function lerp(a: number, b: number, t: number): number {
 // does not: linearly interpolating across many seconds would show the box
 // visibly drifting toward wherever they happen to reappear, which isn't
 // where they actually were in between. So only bridge gaps up to this
-// long; beyond it, the caller falls back to holding the last known box.
+// long; beyond it, the player's box/name is left off entirely (see the
+// `if (!found) return null` below) rather than freezing at their last
+// known spot - a box stuck floating over empty court reads as "still
+// tracking, just not moving," which is worse than admitting the tracker
+// lost them.
 const MAX_GLIDE_GAP_S = 2;
 
 // Looks past the immediate next sample for the first later one that still
@@ -77,7 +81,8 @@ interface PlayerTrackingOverlayProps {
 // re-render regardless; the actual complaint was the stepping motion, not
 // render cost. When a player is missing from the very next sample (a brief
 // occlusion), findNextMatch looks further ahead so the glide continues
-// across the gap instead of freezing - see MAX_GLIDE_GAP_S for how far.
+// across the gap instead of freezing - see MAX_GLIDE_GAP_S for how far,
+// and for what happens once even that lookahead comes up empty.
 function PlayerTrackingOverlayImpl({
   frames,
   currentTimeS,
@@ -90,8 +95,6 @@ function PlayerTrackingOverlayImpl({
 
   const idx = Math.max(0, findIndexAtOrBefore(frames, currentTimeS));
   const frameA = frames[idx];
-  const frameB = idx + 1 < frames.length ? frames[idx + 1] : null;
-  const nextById = frameB ? new Map(frameB.players.map((p): [number, PlayerBox] => [p.stable_id, p])) : null;
 
   return (
     <Box
@@ -101,26 +104,30 @@ function PlayerTrackingOverlayImpl({
       sx={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none", zIndex: 1 }}
     >
       {frameA.players.map((p) => {
-        // Prefer the immediate next sample; if this player dropped out of
-        // it (occluded, off-frame), look further ahead within
-        // MAX_GLIDE_GAP_S. Beyond that - or if they never reappear - just
-        // hold at their last known box rather than jumping/vanishing.
-        const immediate = nextById?.get(p.stable_id);
-        const found = immediate
-          ? { box: immediate, t: frameB!.t }
-          : findNextMatch(frames, idx + 2, p.stable_id, frameA.t, MAX_GLIDE_GAP_S);
+        // Look ahead (starting at the very next sample) for this same
+        // stable_id, as long as it turns up within MAX_GLIDE_GAP_S -
+        // findNextMatch itself enforces that gap check on every candidate
+        // it looks at, including the immediate next sample. That last part
+        // matters: a stable_id can legitimately reappear across a much
+        // longer break than that (e.g. a stretch where detection produced
+        // nothing for *any* player, well past MAX_GLIDE_GAP_S) purely
+        // because it's the one id nothing else in the roster happened to
+        // reuse - treating that as "immediate" and gliding across the
+        // whole real gap used to make that one player look tracked the
+        // entire time while everyone else correctly disappeared.
+        const found = findNextMatch(frames, idx + 1, p.stable_id, frameA.t, MAX_GLIDE_GAP_S);
+        // Not reacquired within the glide window - the tracker isn't
+        // actively following this player right now, so leave them off
+        // rather than pinning their box to where they used to be.
+        if (!found) return null;
         const frac =
-          found && found.t > frameA.t
-            ? Math.min(1, Math.max(0, (currentTimeS - frameA.t) / (found.t - frameA.t)))
-            : 0;
-        const [x1, y1, x2, y2] = found
-          ? [
-              lerp(p.box[0], found.box.box[0], frac),
-              lerp(p.box[1], found.box.box[1], frac),
-              lerp(p.box[2], found.box.box[2], frac),
-              lerp(p.box[3], found.box.box[3], frac),
-            ]
-          : p.box;
+          found.t > frameA.t ? Math.min(1, Math.max(0, (currentTimeS - frameA.t) / (found.t - frameA.t))) : 0;
+        const [x1, y1, x2, y2] = [
+          lerp(p.box[0], found.box.box[0], frac),
+          lerp(p.box[1], found.box.box[1], frac),
+          lerp(p.box[2], found.box.box[2], frac),
+          lerp(p.box[3], found.box.box[3], frac),
+        ];
         const color = colorForId(p.stable_id);
         const cx = (x1 + x2) / 2;
         return (

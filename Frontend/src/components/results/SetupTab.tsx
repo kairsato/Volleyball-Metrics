@@ -1,10 +1,11 @@
-import { useState, type ComponentType } from "react";
+import { useState, type ComponentType, type ReactElement } from "react";
 import { useNavigate } from "react-router-dom";
 import Alert from "@mui/material/Alert";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
 import Chip from "@mui/material/Chip";
+import type { ChipProps } from "@mui/material/Chip";
 import Dialog from "@mui/material/Dialog";
 import DialogActions from "@mui/material/DialogActions";
 import DialogContent from "@mui/material/DialogContent";
@@ -13,11 +14,13 @@ import DialogTitle from "@mui/material/DialogTitle";
 import Divider from "@mui/material/Divider";
 import Stack from "@mui/material/Stack";
 import type { SxProps, Theme } from "@mui/material/styles";
+import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import AccessTimeIcon from "@mui/icons-material/AccessTime";
 import AutoAwesomeIcon from "@mui/icons-material/AutoAwesome";
 import EditIcon from "@mui/icons-material/Edit";
 import GridOnIcon from "@mui/icons-material/GridOn";
+import LockIcon from "@mui/icons-material/Lock";
 import PeopleAltIcon from "@mui/icons-material/PeopleAlt";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import ScoreboardIcon from "@mui/icons-material/Scoreboard";
@@ -30,13 +33,18 @@ interface SetupCardProps {
   icon: ComponentType<{ sx?: SxProps<Theme> }>;
   title: string;
   description: string;
-  needsAttention: boolean;
-  // When true, the un-done state renders as a neutral "Not set" chip
-  // instead of the "Automatically determined" chip - for a step that's
-  // genuinely opt-in (e.g. Warmup Period) and has no automatic value to
-  // speak of until the user sets one, rather than something every video
-  // gets an algorithmic answer for up front.
-  optional?: boolean;
+  chipLabel: string;
+  chipColor: ChipProps["color"];
+  chipIcon?: ReactElement;
+  buttonLabel: string;
+  // True while the step before this one in the chain isn't confirmed yet -
+  // greys the whole card out and disables its button rather than letting it
+  // navigate anywhere, with `lockedReason` explaining why on hover. Distinct
+  // from the "Not set"/"Automatically determined"/"User modified" chip
+  // states below, which are all about THIS step's own progress rather than
+  // whether it's reachable at all.
+  locked?: boolean;
+  lockedReason?: string;
   onClick: () => void;
 }
 
@@ -45,43 +53,39 @@ interface SetupCardProps {
 // same icon at alignItems: "flex-start" against a two-line title) used to
 // throw that off since a longer description made the row taller without
 // the icon and title actually sharing a center line.
-//
-// The chip communicates provenance, not just completion: everything here
-// starts out algorithmic (tracking's own player guesses, an OCR/heuristic
-// score read, calibration's un-reviewed points) and stays labeled
-// "Automatically determined" until a human actually confirms or edits it,
-// at which point it becomes "User modified" - needsAttention is already
-// exactly "not yet confirmed" for every one of these steps (see each
-// step's own confirm() call), so no separate provenance flag is needed.
-function SetupCard({ icon: Icon, title, description, needsAttention, optional, onClick }: SetupCardProps) {
-  return (
-    <Card variant="outlined">
+function SetupCard({ icon: Icon, title, description, chipLabel, chipColor, chipIcon, buttonLabel, locked, lockedReason, onClick }: SetupCardProps) {
+  const card = (
+    <Card variant="outlined" sx={{ opacity: locked ? 0.55 : 1 }}>
       <Box sx={{ p: 2.5, pb: 1.5 }}>
         <Stack direction="row" spacing={1.5} sx={{ alignItems: "center", mb: 0.5 }}>
-          <Icon sx={{ color: "primary.main", fontSize: 28, flexShrink: 0 }} />
+          <Icon sx={{ color: locked ? "text.disabled" : "primary.main", fontSize: 28, flexShrink: 0 }} />
           <Typography variant="subtitle1" sx={{ fontWeight: 600, flex: 1 }}>
             {title}
           </Typography>
-          {needsAttention ? (
-            optional ? (
-              <Chip size="small" color="default" variant="outlined" label="Not set" />
-            ) : (
-              <Chip size="small" color="warning" variant="outlined" icon={<AutoAwesomeIcon />} label="Automatically determined" />
-            )
-          ) : (
-            <Chip size="small" color="primary" variant="outlined" icon={<EditIcon />} label="User modified" />
-          )}
+          <Chip size="small" color={chipColor} variant="outlined" icon={chipIcon} label={chipLabel} />
         </Stack>
         <Typography variant="body2" color="text.secondary">
           {description}
         </Typography>
       </Box>
       <Stack direction="row" sx={{ justifyContent: "flex-end", px: 2.5, pb: 2, pt: 0.5 }}>
-        <Button size="small" variant="outlined" onClick={onClick}>
-          Manually override
+        <Button size="small" variant="outlined" disabled={locked} onClick={onClick}>
+          {buttonLabel}
         </Button>
       </Stack>
     </Card>
+  );
+
+  if (!locked || !lockedReason) return card;
+  // Wrapped in a plain Box rather than putting the Tooltip directly on
+  // Card - a disabled Button inside would otherwise swallow hover/focus
+  // events before they reach the Tooltip (MUI's own documented gotcha),
+  // and hovering anywhere else on a greyed-out card is exactly where a
+  // user would look to ask "why can't I click this" anyway.
+  return (
+    <Tooltip title={lockedReason}>
+      <Box>{card}</Box>
+    </Tooltip>
   );
 }
 
@@ -192,7 +196,7 @@ function ProcessingSection({ job }: { job: Job }) {
       <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
         Processing is deterministic: given the same video and calibration, reprocessing always produces
         the same results. Reprocessing clears the current court calibration along with everything else, so
-        if court calibration is the only thing that needs fixing, using the Court Calibration step above
+        if court calibration is the only thing that needs fixing, using the Court Identification step above
         is faster and leaves player names, groupings, and score corrections in place.
       </Typography>
 
@@ -215,7 +219,7 @@ function ProcessingSection({ job }: { job: Job }) {
             up attached to the wrong people, and calibration marked against the previous run has no
             guaranteed relationship to this one. All three will need to be redone from the Setup tab
             afterward - if calibration is the only thing you need to fix, recalibrating from the Court
-            Calibration step instead is much cheaper and keeps everything else.
+            Identification step instead is much cheaper and keeps everything else.
           </DialogContentText>
         </DialogContent>
         <DialogActions>
@@ -239,58 +243,79 @@ interface SetupTabProps {
 // description, and a chip showing whether it's still the algorithm's
 // unreviewed guess ("Automatically determined") or something a human has
 // confirmed/edited ("User modified") - the actual work for all four happens
-// on its own full page (Court Calibration, Player Identification, Scoring
-// Determination, Warmup Period), reached via the same
+// on its own full page (Court Identification, Scoring Identification, Player
+// Identification, Warmup Period), reached via the same
 // /game/setup/<step>?job=<id> URL pattern.
 //
-// Player Identification used to be locked until court calibration was
-// done. It no longer is - the court boundary is itself only ever an
-// algorithmic best guess (see PlayerIdentificationPage's own warning
-// dialog), so gating one heuristic step behind another added friction
-// without actually guaranteeing accuracy. Court calibration is still
-// listed first since it's the natural place to start.
+// The first three are a strict chain, in this order, each locked until the
+// one before it is confirmed by the user:
+//   Court Identification -> Scoring Identification -> Player Identification.
+// Scoring and player positions both derive from the court boundary, so that
+// goes first to avoid doing the work twice against a boundary that's about
+// to change. Player Identification comes last because it uses the confirmed
+// sets: a set says which team is on which side of the net, which is what
+// lets its side/set filter narrow a wall of detections down to the handful
+// of people who can actually be on one side of the court at once.
 export function SetupTab({ job }: SetupTabProps) {
   const navigate = useNavigate();
   const courtCalibrated = job.completed_stages.includes("court_calibration");
+  const courtConfirmed = job.court_calibration_confirmed;
+  const scoringConfirmed = job.scoring_confirmed;
 
   return (
     <Stack spacing={2}>
       <Alert severity="info">
-        Every stat on this page is computed from the values below. They come from tracking,
-        heuristics, and OCR - not a human - so they <strong>can be wrong</strong>. It's OK to
-        override any of them if something looks off; just expect stats to shift once you do.
+        Every stat on this page is computed from the values below. They come from tracking and
+        heuristics - not a human - so they <strong>can be wrong</strong>. It's OK to override any of
+        them if something looks off; just expect stats to shift once you do. Work through the first
+        three steps in order - each unlocks once the one before it is confirmed.
       </Alert>
       <SetupCard
         icon={GridOnIcon}
-        title="Court Calibration"
+        title="Court Identification"
         description="Mark the court boundary and net position so tracking can work out where players and the ball are."
-        needsAttention={!courtCalibrated}
+        chipLabel={!courtCalibrated ? "Automatically determined" : courtConfirmed ? "User modified" : "Requires confirmation"}
+        chipColor={!courtCalibrated || !courtConfirmed ? "warning" : "primary"}
+        chipIcon={!courtCalibrated || !courtConfirmed ? <AutoAwesomeIcon /> : <EditIcon />}
+        buttonLabel={courtCalibrated && !courtConfirmed ? "View Detection" : "Manually override"}
         onClick={() => navigate(`/game/setup/court-calibration?job=${job.id}`)}
+      />
+      <SetupCard
+        icon={ScoreboardIcon}
+        title="Scoring Identification"
+        description="Determine or correct the match score - who won each rally and how rallies group into sets."
+        chipLabel={!courtConfirmed ? "Locked" : scoringConfirmed ? "User modified" : "Requires confirmation"}
+        chipColor={!courtConfirmed ? "default" : scoringConfirmed ? "primary" : "warning"}
+        chipIcon={!courtConfirmed ? <LockIcon /> : scoringConfirmed ? <EditIcon /> : <AutoAwesomeIcon />}
+        buttonLabel={courtConfirmed && !scoringConfirmed ? "Review scoring" : "Manually override"}
+        locked={!courtConfirmed}
+        lockedReason="Requires confirmation of Court Identification"
+        onClick={() => navigate(`/game/setup/scoring-determination?job=${job.id}`)}
       />
       <SetupCard
         icon={PeopleAltIcon}
         title="Player Identification"
-        description="Assign names to detected players, merge duplicates, or ignore false detections."
-        needsAttention={job.needs_player_id}
-        onClick={() =>
-          navigate(`/game/setup/player-identification?job=${job.id}`, {
-            state: { showCourtAccuracyWarning: true },
-          })
+        description="Assign names to detected players, merge duplicates, or ignore false detections - one set and side of the court at a time."
+        chipLabel={!scoringConfirmed ? "Locked" : job.needs_player_id ? "Automatically determined" : "User modified"}
+        chipColor={!scoringConfirmed ? "default" : job.needs_player_id ? "warning" : "primary"}
+        chipIcon={!scoringConfirmed ? <LockIcon /> : job.needs_player_id ? <AutoAwesomeIcon /> : <EditIcon />}
+        buttonLabel="Manually override"
+        locked={!scoringConfirmed}
+        lockedReason={
+          courtConfirmed
+            ? "Requires confirmation of Scoring Identification"
+            : "Requires confirmation of Court Identification, then Scoring Identification"
         }
-      />
-      <SetupCard
-        icon={ScoreboardIcon}
-        title="Scoring Determination"
-        description="Determine or correct the match score - who won each rally and how rallies group into sets."
-        needsAttention={job.needs_scoring_review}
-        onClick={() => navigate(`/game/setup/scoring-determination?job=${job.id}`)}
+        onClick={() => navigate(`/game/setup/player-identification?job=${job.id}`)}
       />
       <SetupCard
         icon={TimerIcon}
         title="Warmup Period"
         description="Trim off pre-game warmup (or anything after the match) - footage, the video player, thumbnails, and every rally/stat outside that window are excluded everywhere."
-        needsAttention={!job.warmup_confirmed}
-        optional
+        chipLabel={!job.warmup_confirmed ? "Not set" : "User modified"}
+        chipColor={!job.warmup_confirmed ? "default" : "primary"}
+        chipIcon={!job.warmup_confirmed ? undefined : <EditIcon />}
+        buttonLabel="Set"
         onClick={() => navigate(`/game/setup/warmup-period?job=${job.id}`)}
       />
       <ProcessingSection job={job} />

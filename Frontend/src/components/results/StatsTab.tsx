@@ -319,7 +319,7 @@ export function StatsTab({ jobId, results, flatEvents, onSeek, onJumpToAction }:
             <StatTile value={matchup.wins_b} label="Team B wins" />
           </Grid>
           <Typography variant="caption" color="text.secondary" sx={{ display: "block", mt: 1.5 }}>
-            No named-team scoring configured for this video yet (see Setup → Scoring Determination) - showing the
+            No named-team scoring configured for this video yet (see Setup → Scoring Identification) - showing the
             anonymous geometric Team A/B split instead.
           </Typography>
         </Card>

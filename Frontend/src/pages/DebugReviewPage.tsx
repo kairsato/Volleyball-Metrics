@@ -475,7 +475,7 @@ function CourtPanel({
       <Typography variant="body2" color="text.secondary">
         Court calibration is what every other tab's real-world positions (court coordinates, minimap, camera-pose
         height) are derived from - if the ball/player minimap looks off, this is usually why. Editing the actual
-        points is done from the full Court Calibration tool, not here.
+        points is done from the full Court Identification tool, not here.
       </Typography>
 
       <Stack direction="row" spacing={1} sx={{ flexWrap: "wrap" }}>
@@ -512,7 +512,7 @@ function CourtPanel({
 
       <Box>
         <Button variant="contained" onClick={() => navigate(`/game/setup/court-calibration?job=${job.id}`)}>
-          Open Court Calibration
+          Open Court Identification
         </Button>
       </Box>
     </Stack>

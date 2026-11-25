@@ -245,11 +245,16 @@ export function ResultsView({ job }: ResultsViewProps) {
     return () => el.removeEventListener("timeupdate", handleTimeUpdate);
   }, [playlist, warmupStartS, warmupEndS]);
 
-  // Drives the number badge on the Setup tab below - the same
-  // needs_player_id/needs_scoring_review flags the game grid uses for its
-  // own "Setup needed" chip (see GameGrid.tsx), computed server-side so
-  // this doesn't need its own fetch just to count unnamed players.
-  const setupAttentionCount = (job.needs_player_id ? 1 : 0) + (job.needs_scoring_review ? 1 : 0);
+  // Drives the number badge on the Setup tab below - out of the 3 gating
+  // steps (SetupTab.tsx: Court Identification, then Scoring Identification,
+  // then Player Identification, each locked behind the one before it), how
+  // many still need attention. Warmup Period doesn't count - it's an
+  // optional step, not one of the 3 that gate anything. These are the same
+  // flags the game grid uses for its own "Setup needed" chip (see
+  // GameGrid.tsx), computed server-side so this doesn't need its own fetch
+  // just to count unnamed players.
+  const setupAttentionCount =
+    (job.court_calibration_confirmed ? 0 : 1) + (job.scoring_confirmed ? 0 : 1) + (job.needs_player_id ? 1 : 0);
 
   // Same team_x_id/team_y_id -> name lookup StatsTab already does - VideoPlayer's
   // Score annotation only ever needs the resolved names, not the raw config.

@@ -353,7 +353,7 @@ export function AnalyticsTab({ results, onSeek }: AnalyticsTabProps) {
           {!quality.teams_available &&
             "Team splitting isn't available for this video, so placement/blocker factors below are skipped. "}
           {!quality.height_available &&
-            "Trajectory-height factors aren't available - mark the net-top points in Court Calibration to enable them."}
+            "Trajectory-height factors aren't available - mark the net-top points in Court Identification to enable them."}
         </Alert>
       )}
 

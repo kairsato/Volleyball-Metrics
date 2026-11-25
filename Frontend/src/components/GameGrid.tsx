@@ -29,17 +29,24 @@ function formatUploadDate(isoDate: string): string {
 }
 
 // A second chip next to the video-analysis status one, shown only once a
-// job is complete and something still needs a human's attention - naming
-// detected players and/or reviewing uncertain scoring calls (see
-// Job.needs_player_id/needs_scoring_review, computed server-side in
-// jobs_router._job_out so the grid doesn't have to fetch each video's
-// results/score separately just to know this).
+// job is complete and something still needs a human's attention -
+// confirming court identification, scoring identification, and/or player
+// identification (see Job.court_calibration_confirmed/scoring_confirmed/
+// needs_player_id, computed server-side in jobs_router._job_out so the grid
+// doesn't have to fetch each video's results/score separately just to know
+// this) - same 3 steps ResultsView.tsx's own Setup tab badge counts.
 function SetupNeededChip({ job }: { job: Job }) {
-  if (job.status !== "complete" || (!job.needs_player_id && !job.needs_scoring_review)) return null;
+  if (
+    job.status !== "complete" ||
+    (job.court_calibration_confirmed && job.scoring_confirmed && !job.needs_player_id)
+  ) {
+    return null;
+  }
 
   const reasons = [
+    !job.court_calibration_confirmed && "court identification",
+    !job.scoring_confirmed && "scoring identification",
     job.needs_player_id && "player identification",
-    job.needs_scoring_review && "game scoring",
   ]
     .filter(Boolean)
     .join(" and ");

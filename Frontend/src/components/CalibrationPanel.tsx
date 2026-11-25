@@ -73,6 +73,23 @@ const POINT_TITLES = [
   "Net Top Right",
 ];
 
+// autoDetectCalibration's confidences are keyed by calibration.py's own
+// point names (middle_left/middle_right/far_left/far_right) - mapped here
+// to the same on-canvas labels POINT_TITLES already uses for those same 4
+// points, so a low-confidence warning below points at a label the user can
+// actually find on the image.
+const AUTO_DETECT_POINT_LABEL: Record<string, string> = {
+  middle_left: POINT_TITLES[0],
+  middle_right: POINT_TITLES[1],
+  far_left: POINT_TITLES[2],
+  far_right: POINT_TITLES[3],
+};
+// Below this, treat a point as worth a second look - see
+// court_autocalibration.py's module docstring: real testing put clearly-bad
+// points at 0.06-0.26 confidence and clearly-good ones at 0.73-0.99, so this
+// sits cleanly between the two rather than being finely tuned.
+const AUTO_DETECT_LOW_CONFIDENCE = 0.5;
+
 const NET_HEIGHT_OPTIONS: { value: number; label: string }[] = [
   { value: 2.43, label: "Men's / mixed (2.43m)" },
   { value: 2.24, label: "Women's (2.24m)" },
@@ -464,6 +481,12 @@ export function CalibrationPanel({ job, onSaved }: CalibrationPanelProps) {
   const [cameraPoseAvailable, setCameraPoseAvailable] = useState<boolean | null>(null);
   const [redoDialogOpen, setRedoDialogOpen] = useState(false);
   const [redoing, setRedoing] = useState(false);
+  const [autoDetecting, setAutoDetecting] = useState(false);
+  // Set only right after a successful auto-detect (see handleAutoDetect) -
+  // cleared on manual edits/reload rather than persisted, since it's a
+  // one-time "here's what the model saw" hint, not an ongoing property of
+  // the saved calibration itself.
+  const [autoConfidences, setAutoConfidences] = useState<Record<string, number> | null>(null);
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [displayWidth, setDisplayWidth] = useState(0);
   const [error, setError] = useState<string | null>(null);
@@ -654,6 +677,40 @@ export function CalibrationPanel({ job, onSaved }: CalibrationPanelProps) {
   function handleReset() {
     if (!naturalSize) return;
     setPoints(presetPoints(naturalSize.width, naturalSize.height));
+    setAutoConfidences(null);
+  }
+
+  // Runs the trained court-keypoint model against this job's own
+  // calibration frame and loads whatever it suggests straight into the
+  // draggable points below - server-side it's saved unconfirmed already
+  // (see calibration_router.auto_detect), so nothing downstream trusts it
+  // until this same "Set Court Identification" button below is pressed.
+  // Net corners are reliably accurate; the baseline corners only as
+  // accurate as whether they're actually in frame - see
+  // court_autocalibration.py's module docstring - hence surfacing
+  // confidences below rather than pretending this is a final answer.
+  async function handleAutoDetect() {
+    setAutoDetecting(true);
+    setError(null);
+    try {
+      const result = await api.autoDetectCalibration(job.id);
+      setPoints([
+        result.middle_left,
+        result.middle_right,
+        result.far_left,
+        result.far_right,
+        result.net_top_left,
+        result.net_top_right,
+      ]);
+      setNetHeightM(result.net_height_m);
+      setConfirmed(result.confirmed);
+      setCameraPoseAvailable(result.camera_pose_available);
+      setAutoConfidences(result.confidences);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAutoDetecting(false);
+    }
   }
 
   async function handleSave(): Promise<boolean> {
@@ -759,7 +816,7 @@ export function CalibrationPanel({ job, onSaved }: CalibrationPanelProps) {
   return (
     <Box sx={{ height: "100%", display: "flex", flexDirection: "column" }}>
       <Typography variant="h5" sx={{ fontWeight: 600, mb: 2, flexShrink: 0 }}>
-        Court calibration
+        Court identification
       </Typography>
 
       <Stack direction={{ xs: "column", md: "row" }} spacing={2.5} sx={{ flex: 1, minHeight: 0 }}>
@@ -893,6 +950,7 @@ export function CalibrationPanel({ job, onSaved }: CalibrationPanelProps) {
                     onMouseDown={(event) => {
                       event.preventDefault();
                       setDragIndex(i);
+                      setAutoConfidences(null);
                     }}
                   />
                   <div className="calibration-handle-label" style={{ left: point.x * s + 13, top: point.y * s }}>
@@ -1052,6 +1110,33 @@ export function CalibrationPanel({ job, onSaved }: CalibrationPanelProps) {
                 }
                 sx={{ alignSelf: "flex-start" }}
               />
+
+              {autoConfidences && (
+                <Alert severity={Object.values(autoConfidences).some((c) => c < AUTO_DETECT_LOW_CONFIDENCE) ? "warning" : "success"}>
+                  {Object.values(autoConfidences).some((c) => c < AUTO_DETECT_LOW_CONFIDENCE) ? (
+                    <>
+                      Low confidence on{" "}
+                      {Object.entries(autoConfidences)
+                        .filter(([, c]) => c < AUTO_DETECT_LOW_CONFIDENCE)
+                        .map(([name]) => AUTO_DETECT_POINT_LABEL[name] ?? name)
+                        .join(", ")}
+                      {" "}- double-check those points before saving, especially if they land near the edge of the
+                      frame.
+                    </>
+                  ) : (
+                    "Automatic detection was confident about all 4 points - still worth a quick visual check before saving."
+                  )}
+                </Alert>
+              )}
+
+              <Button
+                variant="outlined"
+                fullWidth
+                disabled={locked || autoDetecting}
+                onClick={() => void handleAutoDetect()}
+              >
+                {autoDetecting ? "Detecting..." : "Try automatic detection"}
+              </Button>
 
               <Button variant="outlined" color="inherit" fullWidth disabled={locked} onClick={handleReset}>
                 Reset

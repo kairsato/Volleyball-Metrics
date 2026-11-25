@@ -29,9 +29,8 @@ import ClearAllIcon from "@mui/icons-material/ClearAll";
 import RestartAltIcon from "@mui/icons-material/RestartAlt";
 import WarningAmberIcon from "@mui/icons-material/WarningAmber";
 import { api } from "../../lib/api";
-import type { Job, OcrRegion, Rally, ScoreConfig, ScoreMethod, ScoreResult, TeamEntry } from "../../lib/types";
+import type { Job, Rally, ScoreConfig, ScoreMethod, ScoreResult, TeamEntry } from "../../lib/types";
 import { LockOverlay } from "../LockOverlay";
-import { ScoreRegionPicker } from "./ScoreRegionPicker";
 import { ScoreTrackEditor, WIN_COLOR, LOSS_COLOR } from "./ScoreTrackEditor";
 import { formatTimestamp } from "./types";
 
@@ -39,7 +38,6 @@ const METHOD_LABELS: Record<ScoreMethod, string> = {
   none: "None",
   manual: "Manual",
   automatic: "Heuristic",
-  ocr: "Computer Vision",
 };
 
 // Shown under each option in the Method dropdown so it's clear what each
@@ -48,7 +46,6 @@ const METHOD_DESCRIPTIONS: Record<ScoreMethod, string> = {
   none: "Scoring isn't tracked for this video.",
   manual: "You assign every rally's winner and every set boundary yourself, from scratch.",
   automatic: "Guesses each rally's winner from which side serves the next rally, tracked from the ball - no scoreboard needed, but never certain.",
-  ocr: "Reads the scoreboard region you mark using a YOLO detector plus a digit-reading model - untested on real footage, so expect to correct it.",
 };
 
 type RangeType = "match" | "sets" | "rallies";
@@ -278,91 +275,6 @@ function SetsList({
   );
 }
 
-// Draws/redraws are held as a local draft, not saved to score_config.json
-// on every mouse-up the way the picker's own onRegionChange normally would
-// be - only committed (via onConfirm) when the user hits OK, so closing
-// the dialog with Cancel (or the backdrop) discards whatever was drawn.
-function OcrRegionDialog({
-  open,
-  onClose,
-  jobId,
-  minTimeS,
-  maxTimeS,
-  initialRegion,
-  initialMinConfidence,
-  reverseDirection,
-  onReverseDirectionChange,
-  onConfirm,
-}: {
-  open: boolean;
-  onClose: () => void;
-  jobId: string;
-  minTimeS: number;
-  maxTimeS: number;
-  initialRegion: OcrRegion | null;
-  initialMinConfidence: number;
-  reverseDirection: boolean;
-  onReverseDirectionChange: (value: boolean) => void;
-  onConfirm: (region: OcrRegion, minConfidence: number) => void;
-}) {
-  const [draftRegion, setDraftRegion] = useState<OcrRegion | null>(initialRegion);
-  const [draftMinConfidence, setDraftMinConfidence] = useState(initialMinConfidence);
-
-  useEffect(() => {
-    if (open) {
-      setDraftRegion(initialRegion);
-      setDraftMinConfidence(initialMinConfidence);
-    }
-    // Only reset the draft when the dialog is (re)opened, not every time
-    // initialRegion/initialMinConfidence's identity happens to change while
-    // it's already open.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open]);
-
-  return (
-    <Dialog open={open} onClose={onClose} maxWidth="xl" fullWidth>
-      <DialogTitle>Scoreboard Identification Region</DialogTitle>
-      <DialogContent>
-        <ScoreRegionPicker
-          jobId={jobId}
-          minTimeS={minTimeS}
-          maxTimeS={maxTimeS}
-          region={draftRegion}
-          onRegionChange={setDraftRegion}
-          minConfidence={draftMinConfidence}
-          onMinConfidenceChange={setDraftMinConfidence}
-        />
-
-        <FormControlLabel
-          sx={{ ml: 0, mt: 2 }}
-          control={
-            <Switch
-              size="small"
-              checked={reverseDirection}
-              onChange={(e) => onReverseDirectionChange(e.target.checked)}
-            />
-          }
-          label={<Typography variant="body2">Reverse score direction</Typography>}
-        />
-        <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
-          Flips which side the left-read number counts for, in case the camera angle has the two
-          sides mirrored from what's assumed.
-        </Typography>
-      </DialogContent>
-      <DialogActions>
-        <Button onClick={onClose}>Cancel</Button>
-        <Button
-          variant="contained"
-          disabled={!draftRegion}
-          onClick={() => draftRegion && onConfirm(draftRegion, draftMinConfidence)}
-        >
-          OK
-        </Button>
-      </DialogActions>
-    </Dialog>
-  );
-}
-
 // Replaces what used to be two separate "From"/"To" number fields with
 // MUI's own range slider (a Slider given an array value - see
 // https://mui.com/material-ui/react-slider/#range-slider): dragging either
@@ -445,7 +357,6 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
   const [rangeType, setRangeType] = useState<RangeType>("match");
   const [rangeStart, setRangeStart] = useState(1);
   const [rangeEnd, setRangeEnd] = useState(1);
-  const [ocrDialogOpen, setOcrDialogOpen] = useState(false);
   // Lifted up from SetsList (rather than each locked control owning its
   // own copy) so every locked surface - the Scoring Determination card,
   // the track editor, and the "Redo Scoring" button itself - all open the
@@ -491,8 +402,7 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
   // meant neither could actually be dragged, since disableSwap treats
   // "already at the other thumb's value" as a hard wall in both
   // directions. Only re-runs when rangeType itself changes, not on every
-  // setCount/rallies update, matching how the rest of this file (e.g.
-  // OcrRegionDialog) only resets a draft on its own explicit trigger.
+  // setCount/rallies update.
   useEffect(() => {
     if (rangeType === "match") return;
     const upperBound = rangeType === "sets" ? (scoreResult?.sets.length ?? 0) : rallies.length;
@@ -529,11 +439,8 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
         merged.method,
         merged.team_x_id,
         merged.team_y_id,
-        merged.ocr_region,
-        merged.cv_reverse_direction,
         merged.invert_side,
         merged.match_alternating_sides,
-        merged.ocr_min_confidence,
       );
       setScoreConfig(saved);
     } catch (err) {
@@ -617,7 +524,6 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
   const team1Name = teamX?.name ?? "Team 1";
   const team2Name = teamY?.name ?? "Team 2";
   const computing = scoreConfig.compute_status === "computing";
-  const maxTimeS = rallies.length > 0 ? rallies[rallies.length - 1].end_time_s : 0;
   const setCount = scoreResult?.sets.length ?? 0;
   // A completed run that couldn't determine a single rally's winner - a
   // near-silent failure otherwise (the track editor would just show every
@@ -631,33 +537,6 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
     scoreResult !== null &&
     scoreResult.rallies.length > 0 &&
     scoreResult.rallies.every((r) => r.winner === null);
-
-  // The OCR region picker's scrub range follows whatever range is
-  // currently selected in the Tools panel (Match/Sets/Rallies), rather
-  // than always spanning the whole video - if you're about to run OCR
-  // over just "Rallies 5-8", the scoreboard you mark should be found by
-  // scrubbing within that window, not the entire match.
-  function rangeTimeBounds(): { minTimeS: number; maxTimeS: number } {
-    const fallback = { minTimeS: 0, maxTimeS };
-    if (rangeType === "match") return fallback;
-
-    if (rangeType === "rallies") {
-      const startRally = rallies[rangeStart - 1];
-      const endRally = rallies[rangeEnd - 1];
-      if (!startRally || !endRally) return fallback;
-      return { minTimeS: startRally.start_time_s, maxTimeS: endRally.end_time_s };
-    }
-
-    const sets = scoreResult?.sets ?? [];
-    const startSet = sets.find((s) => s.set_index === rangeStart - 1);
-    const endSet = sets.find((s) => s.set_index === rangeEnd - 1);
-    const startRally = startSet ? rallies[startSet.start_rally_index] : undefined;
-    const endRally = endSet ? rallies[endSet.end_rally_index] : undefined;
-    if (!startRally || !endRally) return fallback;
-    return { minTimeS: startRally.start_time_s, maxTimeS: endRally.end_time_s };
-  }
-
-  const ocrRange = rangeTimeBounds();
 
   return (
     <Stack spacing={2} sx={{ height: "100%" }}>
@@ -811,25 +690,6 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
                 </>
               )}
 
-              {scoreConfig.method === "ocr" && (
-                <Stack spacing={0.5}>
-                  <Button
-                    variant="outlined"
-                    fullWidth
-                    disabled={computing || scoreConfig.confirmed}
-                    sx={{ py: 1.25 }}
-                    onClick={() => setOcrDialogOpen(true)}
-                  >
-                    {scoreConfig.ocr_region ? "Change scoreboard region" : "Set scoreboard region"}
-                  </Button>
-                  {!scoreConfig.ocr_region && (
-                    <Typography variant="caption" color="text.secondary">
-                      Required before Computer Vision can run.
-                    </Typography>
-                  )}
-                </Stack>
-              )}
-
               {scoreConfig.method === "automatic" && (
                 <Stack spacing={0}>
                   <FormControlLabel
@@ -867,7 +727,7 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
                 </Stack>
               )}
 
-              {(scoreConfig.method === "automatic" || scoreConfig.method === "ocr") && (
+              {scoreConfig.method === "automatic" && (
                 <>
                   <FormControl size="small" fullWidth disabled={computing || scoreConfig.confirmed}>
                     <InputLabel id="score-range-label">Range</InputLabel>
@@ -902,9 +762,7 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
                   <Button
                     variant="contained"
                     startIcon={computing ? <CircularProgress size={16} color="inherit" /> : <AnalyticsIcon />}
-                    disabled={
-                      computing || scoreConfig.confirmed || (scoreConfig.method === "ocr" && !scoreConfig.ocr_region)
-                    }
+                    disabled={computing || scoreConfig.confirmed}
                     onClick={() => void handleAnalyze()}
                   >
                     {computing ? "Analyzing..." : "Analyze"}
@@ -916,10 +774,20 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
                   )}
                   {foundNothing && (
                     <Alert severity="warning">
-                      No winners could be determined for any rally.{" "}
-                      {scoreConfig.method === "ocr"
-                        ? "Double-check the marked scoreboard region - it may be misaligned, or the scoreboard may not be readable there."
-                        : "Ball tracking may not have produced usable data for this video."}
+                      No winners could be determined for any rally. Ball tracking may not have produced usable
+                      data for this video.
+                    </Alert>
+                  )}
+                  {/* With nobody named yet (the norm - scoring is confirmed
+                      before Player Identification) there's nothing to say
+                      which team stood on which side, so the run assumed it.
+                      Said outright, since a wrong assumption reverses every
+                      winner at once and would otherwise look like a bug. */}
+                  {!foundNothing && scoreResult?.sides_assumed && (
+                    <Alert severity="info">
+                      No players are named yet, so which team is on which side was assumed: {team1Name} starts
+                      on the first side and the teams swap each set. If the winners look reversed, turn on
+                      Invert side and Analyze again.
                     </Alert>
                   )}
                 </>
@@ -945,22 +813,6 @@ export function ScoreSection({ job, rallies, currentTime, onSeek, videoElement }
           )}
         </Card>
       </Stack>
-
-      <OcrRegionDialog
-        open={ocrDialogOpen}
-        onClose={() => setOcrDialogOpen(false)}
-        jobId={job.id}
-        minTimeS={ocrRange.minTimeS}
-        maxTimeS={ocrRange.maxTimeS}
-        initialRegion={scoreConfig.ocr_region}
-        initialMinConfidence={scoreConfig.ocr_min_confidence}
-        reverseDirection={scoreConfig.cv_reverse_direction}
-        onReverseDirectionChange={(value) => void saveConfig({ cv_reverse_direction: value })}
-        onConfirm={(region, minConfidence) => {
-          void saveConfig({ ocr_region: region, ocr_min_confidence: minConfidence });
-          setOcrDialogOpen(false);
-        }}
-      />
 
       {/* Shared by the "Redo Scoring" button (SetsList) and every
           LockOverlay - whichever locked control the user clicks, it's this

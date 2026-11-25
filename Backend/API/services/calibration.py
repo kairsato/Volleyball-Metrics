@@ -70,9 +70,8 @@ def frame_size(video_path: Path) -> tuple[int, int]:
 def read_calibration_frame(video_path: Path, timestamp_s: Optional[float] = None) -> tuple[bytes, int, int]:
     """Grabs a single frame JPEG-encoded for a web UI to draw on - frame 0 by
     default (the desktop calibration tool's fixed frame), or a specific
-    timestamp when given, so callers like the score OCR region picker can
-    let the user scrub to a moment where whatever they're marking is
-    actually visible."""
+    timestamp when given, so a caller needing a different moment can let the
+    user scrub to one where whatever they're marking is actually visible."""
     cap = cv2.VideoCapture(str(video_path))
     try:
         if not cap.isOpened():
@@ -192,6 +191,23 @@ def video_duration_s(video_path: Path) -> Optional[float]:
         cap.release()
 
 
+def net_top_preset(middle_left: tuple[float, float], middle_right: tuple[float, float]) -> tuple[dict, dict]:
+    """Untouched starting guess for net_top_left/net_top_right - directly
+    above each of middle_left/middle_right by NET_TOP_PRESET_OFFSET_PX, same
+    offset default_points() below uses for its own made-up starting shape.
+    Factored out so a caller with REAL (not synthetic-grid) middle_left/
+    middle_right coordinates - e.g. court_autocalibration.py's model-
+    detected points - gets a preset that tracks each point's own height
+    independently, rather than forcing both onto one shared y the way
+    default_points' two made-up points (which happen to share a y already)
+    can get away with."""
+    (mlx, mly), (mrx, mry) = middle_left, middle_right
+    return (
+        {"x": mlx, "y": max(0.0, mly - NET_TOP_PRESET_OFFSET_PX)},
+        {"x": mrx, "y": max(0.0, mry - NET_TOP_PRESET_OFFSET_PX)},
+    )
+
+
 def default_points(frame_width: int, frame_height: int) -> dict:
     """Rough starting guess for the 4 ground points plus the 2 net-top
     points, shaped like a typical sideline view: the "far_left"/"far_right"
@@ -217,17 +233,33 @@ def default_points(frame_width: int, frame_height: int) -> dict:
     mid_left_x = int(frame_width * 0.26)
     mid_right_x = int(frame_width * 0.74)
 
-    net_top_y = max(0, mid_top - NET_TOP_PRESET_OFFSET_PX)
+    net_top_left, net_top_right = net_top_preset((mid_left_x, mid_top), (mid_right_x, mid_top))
 
     return {
         "middle_left": {"x": mid_left_x, "y": mid_top},
         "middle_right": {"x": mid_right_x, "y": mid_top},
         "far_left": {"x": close_left_x, "y": close_top},
         "far_right": {"x": close_right_x, "y": close_top},
-        "net_top_left": {"x": mid_left_x, "y": net_top_y},
-        "net_top_right": {"x": mid_right_x, "y": net_top_y},
+        "net_top_left": net_top_left,
+        "net_top_right": net_top_right,
         "net_height_m": DEFAULT_NET_HEIGHT_M,
     }
+
+
+def is_confirmed(output_path: Path) -> bool:
+    """Cheap confirmed-flag read, deliberately not going through
+    existing_points() - that needs frame_width/frame_height for its legacy-
+    format fallback (a video frame read), which jobs_router._job_out (called
+    for every job in a list, e.g. the Games page) has no reason to pay for
+    just to show the Setup tab's lock state. False for a job with no
+    calibration saved at all, same as a fresh job's own default."""
+    court_file = output_path / config.COURT_FILE_NAME
+    if not court_file.exists():
+        return False
+    try:
+        return bool(json.loads(court_file.read_text()).get("confirmed", False))
+    except json.JSONDecodeError:
+        return False
 
 
 def existing_points(output_path: Path, frame_width: int, frame_height: int) -> Optional[dict]:
@@ -342,7 +374,15 @@ def save(
     # Only trust net_top_left/net_top_right - and therefore only attempt a
     # camera pose - once they've actually been dragged onto the net/antenna;
     # solving a "pose" from an untouched preset guess would silently produce
-    # a confident-looking but meaningless height estimate.
+    # a confident-looking but meaningless height estimate. Deliberately
+    # compared against default_points' fixed page-load grid rather than a
+    # preset relative to THIS call's own middle_left/middle_right: the web
+    # panel never moves net_top_left/right on its own when a ground point is
+    # dragged (see CalibrationPanel.tsx), so an untouched net-top is always
+    # still sitting at that original fixed grid position regardless of where
+    # the ground points ended up - a caller wanting its own net-top guess to
+    # likewise read as "untouched" (see court_autocalibration.py's
+    # auto-detect) has to match this same fixed grid, not invent its own.
     preset = default_points(frame_width, frame_height)
     net_top_calibrated = bool(
         np.hypot(net_top_left[0] - preset["net_top_left"]["x"], net_top_left[1] - preset["net_top_left"]["y"])

@@ -185,23 +185,37 @@ def _net_height_m(output_path: Path) -> float:
         return NET_HEIGHT_M
 
 
-def _source_frame_size(output_path: Path) -> tuple[Optional[int], Optional[int]]:
-    """(frame_w, frame_h) of the ORIGINAL uploaded video, as recorded by
-    ball_detection.detectBall - the fixed coordinate space every px/py/box
-    the ball- and player-trajectory endpoints return is measured in,
-    regardless of whichever rendition (see transcode.TRANSCODE_TIERS) the
-    client currently has selected for playback. (None, None) if
-    ball_trajectory.json doesn't exist yet (ball_detection hasn't run) -
-    player detection runs against the same source video, so this is reused
-    for both endpoints rather than each tracking its own copy."""
+def _source_frame_info(output_path: Path) -> tuple[Optional[int], Optional[int], Optional[float]]:
+    """(frame_w, frame_h, fps) of the ORIGINAL uploaded video, as recorded by
+    ball_detection.detectBall - the fixed coordinate space and framerate
+    every px/py/box/frame_idx the ball- and player-trajectory endpoints
+    return is measured/indexed against, regardless of whichever rendition
+    (see transcode.TRANSCODE_TIERS) the client currently has selected for
+    playback. (None, None, None) if ball_trajectory.json doesn't exist yet
+    (ball_detection hasn't run) - player detection runs against the same
+    source video, so this is reused for both endpoints rather than each
+    tracking its own copy.
+
+    The fps here matters beyond labelling: both endpoints below turn a raw
+    entry's frame_idx into a timestamp via frame_idx / fps, and used to
+    estimate that fps as len(entries) / duration_s. That estimate silently
+    assumes one entry per frame - true for ball_speed.json, but
+    player_positions.json only stores a row for frames where a player was
+    actually detected, so its entry count runs well under the true frame
+    count and the derived "fps" comes out too low. Every timestamp computed
+    from it then lands later than it should, by a margin that grows the
+    longer the video runs - which is exactly what made the on-video player
+    boxes drift away from the real players as playback progressed. Reading
+    the real fps ball_detection already recorded avoids the estimate
+    entirely."""
     trajectory_file = output_path / TRAJECTORY_LOG_NAME
     if not trajectory_file.exists():
-        return None, None
+        return None, None, None
     try:
         data = json.loads(trajectory_file.read_text())
-        return data.get("frame_w"), data.get("frame_h")
+        return data.get("frame_w"), data.get("frame_h"), data.get("fps")
     except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
-        return None, None
+        return None, None, None
 
 
 @router.get("/ball-trajectory", response_model=BallTrajectoryOut)
@@ -217,7 +231,7 @@ async def get_ball_trajectory(job_id: str):
 
     output_path = config.output_dir(job_id)
     net_height_m = _net_height_m(output_path)
-    frame_w, frame_h = _source_frame_size(output_path)
+    frame_w, frame_h, source_fps = _source_frame_info(output_path)
     speed_file = output_path / SPEED_LOG_NAME
     if not speed_file.exists():
         return BallTrajectoryOut(
@@ -228,7 +242,7 @@ async def get_ball_trajectory(job_id: str):
     entries = json.loads(speed_file.read_text())
     job = store.get(job_id)
     duration_s = job.duration_s if job else None
-    fps = (len(entries) / duration_s) if duration_s and len(entries) > 0 else DEFAULT_FPS_ASSUMPTION
+    fps = source_fps or ((len(entries) / duration_s) if duration_s and len(entries) > 0 else DEFAULT_FPS_ASSUMPTION)
 
     warmup_cfg = warmup.load_config(output_path)
     start_s, end_s = warmup.effective_range(warmup_cfg, duration_s) if warmup.is_active(warmup_cfg) else (0.0, float("inf"))
@@ -414,7 +428,7 @@ async def get_player_trajectory(job_id: str):
     _require_job(job_id)
 
     output_path = config.output_dir(job_id)
-    frame_w, frame_h = _source_frame_size(output_path)
+    frame_w, frame_h, source_fps = _source_frame_info(output_path)
     positions_file = output_path / players.PLAYER_POSITIONS_NAME
     if not positions_file.exists():
         return PlayerTrajectoryOut(job_id=job_id, frames=[], frame_w=frame_w, frame_h=frame_h)
@@ -422,7 +436,7 @@ async def get_player_trajectory(job_id: str):
     entries = json.loads(positions_file.read_text())
     job = store.get(job_id)
     duration_s = job.duration_s if job else None
-    fps = (len(entries) / duration_s) if duration_s and len(entries) > 0 else DEFAULT_FPS_ASSUMPTION
+    fps = source_fps or ((len(entries) / duration_s) if duration_s and len(entries) > 0 else DEFAULT_FPS_ASSUMPTION)
 
     warmup_cfg = warmup.load_config(output_path)
     start_s, end_s = warmup.effective_range(warmup_cfg, duration_s) if warmup.is_active(warmup_cfg) else (0.0, float("inf"))

@@ -46,9 +46,11 @@ function:
      silently counting them as rostered players. That graph, and every merge
      it actually performed, is saved to IDENTITY_GRAPH_NAME so a bad merge
      (or a split that should have merged) can be inspected after the fact
-     rather than guessed at. Then replays the source video with the final
-     ids, optionally live (the "player identification preview" -
-     show_preview) as well as to disk.
+     rather than guessed at. The final identities are then joined into
+     groups of identities that are probably one person each, for the review
+     UI to name in one go (see _group_identities). Then replays the source
+     video with the final ids, optionally live (the "player identification
+     preview" - show_preview) as well as to disk.
 
 Splitting these into separate functions - rather than one monolithic pass -
 means consolidate_tracklets can be re-run on its own (different matching
@@ -226,6 +228,7 @@ SERVICE_AREA_DEPTH_M = 6.0
 OUTPUT_VIDEO_NAME = "consolidated.mp4"
 POSITIONS_LOG_NAME = "player_positions.json"
 CANDIDATE_MATCHES_LOG_NAME = "player_candidate_matches.json"
+CANDIDATE_GROUPS_LOG_NAME = "player_candidate_groups.json"
 
 # track_and_chain's raw output - every tracklet before any identity has been
 # decided, plus the frame size/fps consolidate_tracklets needs. Lets
@@ -289,6 +292,65 @@ IDENTITY_GRAPH_NAME = "player_identity_graph.json"
 # 50. Loosening either one on its own reunited only part of him.
 CANDIDATE_MAX_APPEARANCE_DISTANCE = 0.34
 CANDIDATE_MAX_ZONE_DISTANCE = 0.95
+
+# The review UI's "suggested groups", built by _group_identities: whole
+# identities joined into groups, and those groups joined into bigger groups,
+# until nothing compatible is left - so that (almost) every identity lands in
+# some group rather than a pile the reviewer has to name one tile at a time.
+#
+# This deliberately gives up the precision the pair hints above are tuned
+# for, at the reviewer's request, because a group is only ever a suggestion:
+# nothing is merged or named until a human assigns it, membership stays
+# editable tile by tile, and the server still refuses to save one name onto two
+# identities that share a frame. What it does NOT give up are the two rules
+# that are not a matter of taste - two identities that were ever on screen
+# together are never grouped (one person is not in two places), and neither
+# are two that are confidently on opposite sides of the net.
+#
+# How groups are compared: every photo either group holds is compared with
+# every photo the other holds and the distances averaged (average linkage),
+# so a group of forty photos is judged on forty photos' worth of evidence
+# rather than on whichever single pair happens to look most alike. Court
+# occupancy is pooled the same way. _pair_cost's cost blend (APPEARANCE_WEIGHT,
+# ZONE_WEIGHT, SIDE_MISMATCH_PENALTY) orders the merges, minus its pixel-space
+# term, which means nothing between two groups.
+#
+# Merges whose pooled appearance and zone distance clear the candidate bars
+# above always go first; those groups are the "parts" the UI shows inside a
+# bigger group, so a reviewer can see which sub-groups were joined on strong
+# evidence and which were joined only because nothing better was left.
+# GROUP_LOOSE_COST_OFFSET is what keeps the two tiers apart: it is added to
+# every merge that fails a bar, so any merge that passes one is cheaper than
+# any that does not.
+#
+# Measured on four real jobs (116 to 1542 identities). Joining the pair hints
+# into cliques left 15-37% of identities in no group at all and 23-241 groups
+# to name; this leaves none ungrouped, in 16-43 groups, in about two seconds
+# at the largest. Checked on every group it made: none holds two identities
+# that share a frame and none holds a confident opposite-sides pair.
+#
+# What was NOT measured, because no hand-made names line up with the current
+# ids (every re-consolidation renumbers them): how often a group holds two
+# people. The loose tier is weak on appearance by construction - its weakest
+# links sit around 0.45 pooled appearance distance, past the 0.38-0.41 mean of
+# provably-different same-side identities - so it is decided mostly by where
+# on the court people were, which is why the strong parts are shown apart.
+#
+# Colour histograms (HSV over head/torso/legs) were tried as an extra term and
+# left out. On the same-person/different-person pairs the label-free protocol
+# above supplies they separate teammates about as well as the ReID embedding
+# (AUC 0.914 vs 0.909 and 0.959 vs 0.974 on two jobs) and add to it when fused
+# (0.937 and 0.978). Inside this grouping that shrank to 6-15% fewer merges of
+# two identities that were provably different people, and not steadily with
+# weight, which is the same pair-level-gain-that-does-not-carry-to-groups
+# result as the stature signal. Extracting them also needs a decode pass
+# consolidation does not otherwise make.
+GROUP_LOOSE_COST_OFFSET = 10.0
+
+# The pair matrix is n x n. Past this many identities the memory and the time
+# of grouping stop being worth it, and the review UI falls back to the pair
+# hints (see API/services/players.build_candidate_groups).
+GROUP_MAX_IDENTITIES = 8000
 
 # A 1-2 frame tracklet is almost always a stray detection BoT-SORT briefly
 # picked up (a spectator's arm, a reflection) rather than a real person;
@@ -2004,6 +2066,236 @@ def _find_candidate_matches(clusters):
     return candidates
 
 
+def _span_conflicts(clusters, nodes):
+    """Boolean n x n matrix over `nodes` (indices into clusters): True where
+    the two identities were ever on screen at the same moment, i.e. can never
+    be the same person. A sweep over span endpoints, so the work is the
+    number of overlapping pairs rather than every pair (see _bridge, which
+    reads spans for the same reason). Spans rather than individual frames on
+    purpose: it is the stricter of the two, and a group built on it can never
+    put one person in two places at once."""
+    events = []
+    for row, index in enumerate(nodes):
+        for start, end in clusters[index]["spans"]:
+            events.append((start, 1, row))
+            events.append((end + 1, -1, row))
+    events.sort(key=lambda e: (e[0], e[1]))  # leaves (-1) before enters (+1) at the same frame
+
+    conflicts = np.zeros((len(nodes), len(nodes)), dtype=bool)
+    active = {}  # row -> how many of its spans are open (one identity can hold several)
+
+    for _frame, delta, row in events:
+        if delta == 1:
+            for other in active:
+                conflicts[row, other] = conflicts[other, row] = True
+            active[row] = active.get(row, 0) + 1
+        else:
+            active[row] -= 1
+            if active[row] == 0:
+                del active[row]
+
+    np.fill_diagonal(conflicts, False)
+
+    return conflicts
+
+
+def _group_identities(clusters, non_player_ids):
+    """
+    Groups of final identities that are probably one person each, built by
+    average-linkage agglomeration - identities joined into groups, groups
+    joined into bigger groups - until nothing compatible is left. See
+    GROUP_LOOSE_COST_OFFSET for what this is for and what it gives up.
+
+    Returns a list of {"stable_ids", "parts", "confidence"} for every group of
+    two or more, in final-stable_id terms (clusters[i] is stable_id i + 1, as
+    in _find_candidate_matches). `parts` splits a group into the sub-groups
+    that were joined on evidence clearing the candidate bars (the rest were
+    joined because nothing better remained); `confidence` is 1 minus the
+    largest pooled appearance distance the group was ever joined across, so
+    it is the weakest link, not the strongest. An identity nothing can
+    compatibly join - the 13th person on a side, say - is left out, and the
+    UI lists it on its own.
+
+    Likely non-players are left out entirely (they are the reviewer's to
+    ignore, and one of them in a group would just be a stranger to remove).
+
+    Average linkage is computed exactly from per-group sums instead of by
+    walking photo pairs: the mean cosine distance between two sets of unit
+    vectors is a function of their mean vectors, so a group's whole gallery
+    costs one dot product per body-shape bucket pair no matter how many
+    photos it has grown to hold. The cheapest partner of every group is kept
+    in best_partner, so a merge only recomputes the rows it actually
+    disturbed rather than rescanning the whole matrix.
+    """
+    nodes = [i for i, cluster in enumerate(clusters) if id(cluster) not in non_player_ids]
+    n = len(nodes)
+
+    if n < 2:
+        return []
+
+    if n > GROUP_MAX_IDENTITIES:
+        print(f"grouping: {n} identities is more than GROUP_MAX_IDENTITIES ({GROUP_MAX_IDENTITIES}) - "
+              f"leaving the suggested groups to the pair hints")
+        return []
+
+    dim = next((len(embedding) for i in nodes for gallery in clusters[i]["embeddings"].values()
+                for embedding, _isolation in gallery), None)
+    if dim is None:
+        return []
+
+    buckets = len(ASPECT_EDGES) + 1
+    shape_cost = np.array([[bin_penalty(a, b) for b in range(buckets)] for a in range(buckets)], dtype=np.float32)
+
+    sums = np.zeros((n, buckets, dim), dtype=np.float32)
+    counts = np.zeros((n, buckets), dtype=np.float32)
+    zones = np.zeros((n, len(clusters[nodes[0]]["zone_counts"])), dtype=np.float32)
+    sides = np.zeros((n, 2), dtype=np.float32)
+
+    for row, index in enumerate(nodes):
+        cluster = clusters[index]
+        for bucket, gallery in cluster["embeddings"].items():
+            for embedding, _isolation in gallery:
+                sums[row, int(bucket)] += embedding
+                counts[row, int(bucket)] += 1
+        zones[row] = cluster["zone_counts"]
+        sides[row] = (cluster["side_counts"]["A"], cluster["side_counts"]["B"])
+
+    conflicts = _span_conflicts(clusters, nodes)
+
+    def side_state():
+        total = sides.sum(axis=1)
+        share = np.where(total > 0, sides.max(axis=1) / np.maximum(total, 1), 0.0)
+        return total > 0, np.where(sides[:, 0] >= sides[:, 1], 0, 1), share
+
+    side_known, side_of, side_share = side_state()
+    zone_share = zones / np.maximum(zones.sum(axis=1, keepdims=True), 1)
+
+    def costs_against(g, others):
+        """Merge cost of group g with each of `others`, the appearance
+        distance behind it, and which of them are not allowed at all."""
+        # dots[j, bucket of j, bucket of g], and how many photo pairs each is a sum over.
+        # Against every row at once and indexed afterwards: it is one BLAS call on a
+        # view, where sums[others] would first copy megabytes on every merge.
+        dots = (sums.reshape(-1, dim) @ sums[g].reshape(-1, dim).T).reshape(n, buckets, buckets)[others]
+        pairs = counts[others][:, :, None] * counts[g][None, None, :]
+        appearance = (
+            (pairs * (0.5 + shape_cost[None, :, :]) - 0.5 * dots).sum(axis=(1, 2))
+            / np.maximum(counts[others].sum(axis=1) * counts[g].sum(), 1)
+        )
+
+        # A group with no zone opinion (no positions) reads as "neither close
+        # nor far" rather than as an exact match.
+        has_zone = (zones[others].sum(axis=1) > 0) & (zones[g].sum() > 0)
+        zone = np.where(has_zone, 1.0 - np.minimum(zone_share[others], zone_share[g][None, :]).sum(axis=1), 0.5)
+
+        mismatch = side_known[others] & side_known[g] & (side_of[others] != side_of[g])
+        penalty = SIDE_MISMATCH_PENALTY * np.minimum(side_share[others], side_share[g]) * mismatch
+
+        cost = APPEARANCE_WEIGHT * appearance + ZONE_WEIGHT * zone + penalty
+        strong = (appearance <= CANDIDATE_MAX_APPEARANCE_DISTANCE) & (zone <= CANDIDATE_MAX_ZONE_DISTANCE)
+        cost = cost + np.where(strong, 0.0, GROUP_LOOSE_COST_OFFSET)
+
+        not_allowed = (
+            conflicts[g, others]
+            | (mismatch & (side_share[others] >= SIDE_MIN_CONFIDENCE) & (side_share[g] >= SIDE_MIN_CONFIDENCE))
+            | (counts[others].sum(axis=1) == 0) | (counts[g].sum() == 0)
+        )
+
+        return np.where(not_allowed, np.inf, cost), appearance
+
+    cost = np.full((n, n), np.inf, dtype=np.float32)
+    for g in range(n - 1):
+        others = np.arange(g + 1, n)
+        row, _appearance = costs_against(g, others)
+        cost[g, others] = row
+        cost[others, g] = row
+
+    best_partner = cost.argmin(axis=1)
+    best_cost = cost[np.arange(n), best_partner]
+
+    alive = np.ones(n, dtype=bool)
+    members = [[row] for row in range(n)]
+    weakest = np.zeros(n, dtype=np.float32)   # largest appearance distance a group was ever joined across
+    strong_parts = None                        # the groups as they stood when the strong merges ran out
+
+    while True:
+        picked = int(best_cost.argmin())
+        if not np.isfinite(best_cost[picked]):
+            break
+
+        if strong_parts is None and best_cost[picked] >= GROUP_LOOSE_COST_OFFSET:
+            strong_parts = [list(members[row]) for row in range(n) if alive[row]]
+
+        a, b = sorted((picked, int(best_partner[picked])))
+
+        _cost, joined_at = costs_against(a, np.array([b]))
+        weakest[a] = max(weakest[a], weakest[b], float(joined_at[0]))
+
+        members[a] += members[b]
+        members[b] = []
+        sums[a] += sums[b]
+        counts[a] += counts[b]
+        zones[a] += zones[b]
+        sides[a] += sides[b]
+        conflicts[a] |= conflicts[b]
+        conflicts[:, a] = conflicts[a]
+        conflicts[a, a] = False
+
+        alive[b] = False
+        cost[b, :] = np.inf
+        cost[:, b] = np.inf
+        best_cost[b] = np.inf
+
+        side_known, side_of, side_share = side_state()
+        zone_share[a] = zones[a] / max(zones[a].sum(), 1)
+
+        others = np.flatnonzero(alive)
+        others = others[others != a]
+        if len(others):
+            row, _appearance = costs_against(a, others)
+            cost[a, others] = row
+            cost[others, a] = row
+
+        # Only rows whose cheapest partner was one of the two that just
+        # merged can have lost it; everyone else can only have gained the
+        # new group a as a cheaper option.
+        stale = np.union1d(np.flatnonzero(alive & ((best_partner == a) | (best_partner == b))), [a])
+        for row_index in stale:
+            best_partner[row_index] = cost[row_index].argmin()
+            best_cost[row_index] = cost[row_index, best_partner[row_index]]
+
+        if len(others):
+            improved = others[cost[others, a] < best_cost[others]]
+            best_partner[improved] = a
+            best_cost[improved] = cost[improved, a]
+
+    if strong_parts is None:
+        strong_parts = [list(members[row]) for row in range(n) if alive[row]]
+
+    part_of = {row: part for part in strong_parts for row in part}
+
+    groups = []
+    for row in range(n):
+        if not alive[row] or len(members[row]) < 2:
+            continue
+
+        seen, parts = set(), []
+        for member in members[row]:
+            part = part_of[member]
+            if part[0] in seen:
+                continue
+            seen.add(part[0])
+            parts.append(sorted(nodes[m] + 1 for m in part))
+
+        groups.append({
+            "stable_ids": sorted(nodes[m] + 1 for m in members[row]),
+            "parts": sorted(parts, key=lambda p: (-len(p), p[0])),
+            "confidence": round(1.0 - float(weakest[row]), 3),
+        })
+
+    return groups
+
+
 def _annotate(frame, entries):
     for stable_id, box in entries:
         x1, y1, x2, y2 = (int(v) for v in box)
@@ -2480,12 +2772,21 @@ def consolidate_tracklets(video_path, output_path, tracklets=None, meta=None, sh
             f, indent=2,
         )
 
+    # Groups of identities, for the review UI to name in one go. Same reasons
+    # as the hints above for skipping it without a court - every signal that
+    # would place an identity is court-derived.
+    candidate_groups = [] if homography is None else _group_identities(clusters, non_player_ids)
+    with open(Path(output_path) / CANDIDATE_GROUPS_LOG_NAME, "w") as f:
+        json.dump(candidate_groups, f)
+
     _save_identity_graph(nodes, graph_edges, merge_log, clusters, non_player_ids, output_path,
                          provisional=homography is None)
 
     elapsed = time.monotonic() - started
+    grouped = sum(len(group["stable_ids"]) for group in candidate_groups)
     print(f"consolidate_tracklets done in {elapsed:.1f}s: consolidated into {len(clusters)} player identities "
-          f"({len(non_player_ids)} flagged likely_non_player), {len(candidate_matches)} candidate same-person hint(s)")
+          f"({len(non_player_ids)} flagged likely_non_player), {len(candidate_matches)} candidate same-person hint(s), "
+          f"{len(candidate_groups)} suggested group(s) holding {grouped} of them")
 
     _replay_and_export(video_path, output_path, clusters, non_player_ids, fps, frame_width, frame_height,
                         show_preview, save_video)

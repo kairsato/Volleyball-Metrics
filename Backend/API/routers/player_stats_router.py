@@ -13,10 +13,8 @@ router = APIRouter(prefix="/api/players", tags=["player-stats"])
 
 @router.get("/profiles", response_model=PlayerProfilesOut)
 async def list_player_profiles():
-    # Normally just a disk read - run_in_threadpool matters on the rare
-    # request that lands right after something changed, where this pays
-    # player_profiles._build()'s full rebuild cost (see its docstring) and
-    # would otherwise block the whole event loop while it does.
+    # Sums a few small stats files - milliseconds, but it is synchronous disk
+    # I/O, so keep it off the event loop thread like the rest of this module.
     profiles = await run_in_threadpool(player_profiles.get_profiles)
     return PlayerProfilesOut(players=[PlayerProfileSummaryOut(**p) for p in profiles])
 

@@ -19,8 +19,9 @@ const BALL_RING_WIDTH_PX = 4;
 // it used to at the old, much coarser stride. A gap bigger than this still
 // means the trajectory genuinely has no data there (the ball was out of
 // frame - see ball_trajectory_smoother.py's out_of_frame status), so beyond
-// it the ball just holds at its last known spot rather than sliding across
-// a gap that isn't real motion.
+// it the marker is left off entirely rather than holding at its last known
+// spot - a ring sitting still over empty court reads as "the ball stopped
+// here," which isn't what a lost-tracking gap actually means.
 const MAX_GLIDE_GAP_S = 1.0;
 
 function lerp(a: number, b: number, t: number): number {
@@ -67,9 +68,13 @@ function BallTrackingOverlayImpl({ points, currentTimeS, videoWidth, videoHeight
 
   const next = idx + 1 < points.length ? points[idx + 1] : null;
   const glideOk = next !== null && next.px !== null && next.py !== null && next.t - current.t <= MAX_GLIDE_GAP_S;
-  const frac = glideOk ? Math.min(1, Math.max(0, (currentTimeS - current.t) / (next!.t - current.t))) : 0;
-  const cx = glideOk ? lerp(current.px, next!.px as number, frac) : current.px;
-  const cy = glideOk ? lerp(current.py, next!.py as number, frac) : current.py;
+  // No nearby next sample to glide toward - the ball isn't actively being
+  // tracked right now (out of frame, or the trajectory simply ends here),
+  // so show nothing rather than a marker frozen at its last known spot.
+  if (!glideOk) return null;
+  const frac = Math.min(1, Math.max(0, (currentTimeS - current.t) / (next!.t - current.t)));
+  const cx = lerp(current.px, next!.px as number, frac);
+  const cy = lerp(current.py, next!.py as number, frac);
 
   return (
     <Box

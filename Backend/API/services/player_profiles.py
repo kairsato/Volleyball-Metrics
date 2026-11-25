@@ -7,9 +7,12 @@ on every page visit. The naive version of this (what PlayersPage/
 PlayerStatsPage used to do) re-fetched and re-aggregated every complete
 job's player_stats.json/player_positions.json/actions.json from scratch on
 every single page load, which only gets slower as more games get added.
-Instead, get_profiles()/get_profile() below serve directly from disk and
-only pay the full rebuild cost once, the first time anything reads this
-after the underlying data actually changed.
+Instead, get_profile() below serves directly from disk and only pays the
+full rebuild cost once, the first time anything reads this after the
+underlying data actually changed. get_profiles() - the Players list - does
+not use the store at all: it only needs a few totals per name, which are
+cheap to sum fresh from each job's small player_stats.json, so it never waits
+on a rebuild.
 
 Staleness is detected via _signature() below - for every complete job, the
 mtime of each file this module actually reads (player_stats.json,
@@ -25,6 +28,7 @@ needed scattered across every mutation site - any change that could affect
 a player's stats necessarily touches one of these files, which this
 notices on the next read.
 """
+import base64
 import json
 from pathlib import Path
 from typing import Optional
@@ -86,6 +90,26 @@ def _player_team(name: str, cfg: dict, teams_by_id: dict[str, dict]) -> tuple[Op
     return None, None
 
 
+def _job_player_records(job, output_path: Path) -> dict[str, dict]:
+    """One job's per-stable_id stats records, or {} when it has none yet.
+
+    Same warmup trimming GET /results applies (see
+    results_router._get_results_sync) - player_stats.json itself is never
+    rewritten when a warmup period is confirmed, only rebased on the fly, so
+    reading it raw here would disagree with what every other stats view in
+    the app already shows for this job."""
+    stats = _load_json(output_path / PLAYER_STATS_NAME)
+    if not stats:
+        return {}
+
+    warmup_cfg = warmup.load_config(output_path)
+    if warmup.is_active(warmup_cfg):
+        start_s, end_s = warmup.effective_range(warmup_cfg, job.duration_s)
+        stats = warmup.rebase_stats(stats, start_s, end_s)
+
+    return stats.get("players", {})
+
+
 def _build() -> dict:
     signature = _signature()
     teams_by_id = _teams_by_id()
@@ -104,35 +128,31 @@ def _build() -> dict:
 
     for job in team_stats._complete_jobs():
         output_path = config.output_dir(job.id)
-        stats = _load_json(output_path / PLAYER_STATS_NAME)
-        if not stats:
-            continue
-
-        # Same warmup trimming GET /results applies (see
-        # results_router._get_results_sync) - player_stats.json itself is
-        # never rewritten when a warmup period is confirmed, only rebased
-        # on the fly, so reading it raw here would disagree with what every
-        # other stats view in the app already shows for this job.
-        warmup_cfg = warmup.load_config(output_path)
-        if warmup.is_active(warmup_cfg):
-            start_s, end_s = warmup.effective_range(warmup_cfg, job.duration_s)
-            stats = warmup.rebase_stats(stats, start_s, end_s)
-
-        player_records = stats.get("players", {})
+        player_records = _job_player_records(job, output_path)
         if not player_records:
             continue
 
         cfg = score.load_config(output_path)
         summary = score.compute_summary(output_path)
 
+        # Only ever needed for stable_ids that actually ended up with a name
+        # below - list_players itself no longer carries thumbnails at all
+        # (see its own docstring), so this asks players.get_player_thumbnail
+        # for exactly the handful this job's roster needs rather than every
+        # detection in it, most of which were never named.
         thumbnails_by_stable_id: dict[str, Optional[str]] = {}
         video_path = config.find_input_video(job.id)
         if video_path is not None:
-            try:
-                for p in players.list_players(video_path, output_path):
-                    thumbnails_by_stable_id[str(p["stable_id"])] = p.get("thumbnail_base64")
-            except Exception:
-                pass
+            for stable_id_str, record in player_records.items():
+                if not (record.get("name") or "").strip():
+                    continue
+                try:
+                    stable_id = int(stable_id_str)
+                    jpeg = players.get_player_thumbnail(video_path, output_path, stable_id)
+                except Exception:
+                    continue
+                if jpeg is not None:
+                    thumbnails_by_stable_id[stable_id_str] = base64.b64encode(jpeg).decode("ascii")
 
         for stable_id_str, record in player_records.items():
             name = (record.get("name") or "").strip()
@@ -214,18 +234,52 @@ def warm() -> None:
 
 def get_profiles() -> list[dict]:
     """Lightweight roster-wide summary - what the Players list page's grid
-    needs, and nothing more (no per-game breakdown, radar, or quality)."""
-    stored = _read_or_build()
-    return [
-        {
-            "name": p["name"],
-            "thumbnail_base64": p["thumbnail_base64"],
-            "total_hits": p["total_hits"],
-            "rallies_participated": p["rallies_participated"],
-            "game_count": len(p["games"]),
-        }
-        for p in stored["players"].values()
-    ]
+    needs, and nothing more (no per-game breakdown, radar, or quality).
+
+    Computed fresh from each complete job's player_stats.json on every call
+    instead of being read out of the persisted store above. Those files are a
+    few KB to a few hundred KB apiece, so summing them takes milliseconds,
+    whereas the store's rebuild (a photo, radar and quality pass for every
+    player - seconds of work whenever it is stale) is not something a grid of
+    names and totals should ever wait on. No photo is decoded here either:
+    each entry just names the (job, stable_id) the page should point an <img>
+    at, and that image loads on its own, lazily, per tile."""
+    summaries: dict[str, dict] = {}
+
+    for job in team_stats._complete_jobs():
+        output_path = config.output_dir(job.id)
+        video_available: Optional[bool] = None
+        counted_this_job: set[str] = set()
+
+        for stable_id_str, record in _job_player_records(job, output_path).items():
+            name = (record.get("name") or "").strip()
+            if not name:
+                continue
+
+            entry = summaries.setdefault(name, {
+                "name": name,
+                "thumbnail_job_id": None,
+                "thumbnail_stable_id": None,
+                "total_hits": 0,
+                "rallies_participated": 0,
+                "game_count": 0,
+            })
+            entry["total_hits"] += record.get("total_hits", 0)
+            entry["rallies_participated"] += record.get("rallies_participated", 0)
+            if name not in counted_this_job:
+                counted_this_job.add(name)
+                entry["game_count"] += 1
+
+            # The first game with a source video still on disk supplies the
+            # photo - a photo can only be cut from a video that still exists.
+            if entry["thumbnail_job_id"] is None:
+                if video_available is None:
+                    video_available = config.find_input_video(job.id) is not None
+                if video_available:
+                    entry["thumbnail_job_id"] = job.id
+                    entry["thumbnail_stable_id"] = int(stable_id_str)
+
+    return list(summaries.values())
 
 
 _EMPTY_PROFILE_CATEGORIES = {

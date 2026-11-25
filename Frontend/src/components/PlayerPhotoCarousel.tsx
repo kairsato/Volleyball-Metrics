@@ -12,6 +12,13 @@ const PHOTO_TRANSITION_DURATION_S = 1.5;
 // page's lineup strips - anywhere a player has more than one thumbnail
 // available (different videos, different angles), this slowly cross-fades
 // between them while hovered, instead of always cycling on its own.
+//
+// `thumbnails` are ready-to-use <img> src strings, not raw base64 - a
+// `data:image/jpeg;base64,...` URI for a caller reading from the
+// already-persisted player-profiles store, or a lazy-loaded thumbnail
+// endpoint URL for a caller reading live per-job player data (see
+// api.playerThumbnailUrl) - so this component stays agnostic to where a
+// photo actually comes from.
 export function PlayerPhotoCarousel({ thumbnails, alt }: { thumbnails: string[]; alt: string }) {
   const [index, setIndex] = useState(0);
   const [isHovering, setIsHovering] = useState(false);
@@ -45,8 +52,10 @@ export function PlayerPhotoCarousel({ thumbnails, alt }: { thumbnails: string[];
         <Box
           key={i}
           component="img"
-          src={`data:image/jpeg;base64,${thumbnail}`}
+          src={thumbnail}
           alt={alt}
+          loading="lazy"
+          decoding="async"
           sx={{
             position: "absolute",
             inset: 0,

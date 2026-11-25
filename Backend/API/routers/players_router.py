@@ -2,7 +2,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Response
 from starlette.concurrency import run_in_threadpool
 
 from .. import config
-from ..services import player_profiles, players, roster
+from ..services import player_profiles, players, roster, score
 from ..jobs import store
 from ..schemas import (
     CandidateGroupOut,
@@ -12,6 +12,8 @@ from ..schemas import (
     PlayerConfirmIn,
     PlayerOut,
     PlayersListOut,
+    PlayerSidesOut,
+    SetSidesOut,
 )
 
 router = APIRouter(prefix="/api/jobs/{job_id}/players", tags=["players"])
@@ -55,12 +57,31 @@ def _get_players_sync(job_id: str) -> PlayersListOut:
 @router.get("", response_model=PlayersListOut)
 async def get_players(job_id: str):
     _require_job(job_id)
-    # list_players does synchronous disk I/O and, on an uncached thumbnail,
-    # a video seek + OpenCV encode - run it off the event loop thread so N
-    # concurrent calls (Players/Teams pages fetch every completed job's
-    # players at once) can actually overlap instead of queueing behind each
-    # other one at a time, blocking the whole server meanwhile.
+    # list_players does synchronous disk I/O - player_positions.json can be
+    # hundreds of MB - run it off the event loop thread so N concurrent
+    # calls (Players/Teams pages fetch every completed job's players at
+    # once) can actually overlap instead of queueing behind each other one
+    # at a time, blocking the whole server meanwhile.
     return await run_in_threadpool(_get_players_sync, job_id)
+
+
+@router.get("/sides", response_model=PlayerSidesOut)
+async def get_sides(job_id: str):
+    """Which side of the net every detection was on, set by set - what the
+    review page's side/set filter narrows its tiles with. Its own endpoint,
+    fetched only once a reviewer actually picks a set/side, rather than part
+    of GET /players: it walks every tracked frame, which is wasted work for
+    the (common) review that never filters."""
+    _require_job(job_id)
+    output_path = config.output_dir(job_id)
+    if not (output_path / players.PLAYER_POSITIONS_NAME).exists():
+        raise HTTPException(
+            status_code=409,
+            detail="Player tracking hasn't finished yet - process the job first.",
+        )
+
+    sets = await run_in_threadpool(score.player_sides_per_set, output_path)
+    return PlayerSidesOut(job_id=job_id, sets=[SetSidesOut(**s) for s in sets])
 
 
 def _remember_in_gallery(video_path, output_path, stable_id_str: str, name: str) -> None:
@@ -76,6 +97,37 @@ def _remember_in_gallery(video_path, output_path, stable_id_str: str, name: str)
     embedding = players.embed_player(video_path, output_path, int(stable_id_str))
     if embedding is not None:
         player_gallery.remember(name.strip(), embedding)
+
+
+@router.get("/{stable_id}/thumbnail")
+async def get_player_thumbnail(job_id: str, stable_id: int, identification: bool = False):
+    """One player's thumbnail, served as an image rather than base64 inside
+    the /players payload - what a tile's <img loading="lazy" src=...> now
+    points at (see players.get_player_thumbnail). GET /players used to
+    decode and encode every non-ignored player's thumbnail before it could
+    return at all; splitting it out here means that response is now just
+    metadata, and the browser's own lazy image loading decides which
+    photos are actually worth a video seek - mostly just the tiles
+    currently on screen, deferring or skipping the rest.
+    """
+    _require_job(job_id)
+
+    video_path = config.find_input_video(job_id)
+    output_path = config.output_dir(job_id)
+    if video_path is None or not output_path.exists():
+        raise HTTPException(status_code=409, detail="Job hasn't produced any output yet.")
+
+    jpeg = await run_in_threadpool(
+        players.get_player_thumbnail, video_path, output_path, stable_id, identification
+    )
+    if jpeg is None:
+        raise HTTPException(status_code=404, detail=f"No usable thumbnail for player #{stable_id}.")
+
+    # Immutable for a given (job, stable_id, identification): the chosen
+    # frame only changes when tracking is re-run, which renumbers stable_ids
+    # anyway - same reasoning as /frame below.
+    return Response(content=jpeg, media_type="image/jpeg",
+                    headers={"Cache-Control": "private, max-age=86400"})
 
 
 @router.get("/{stable_id}/frame")

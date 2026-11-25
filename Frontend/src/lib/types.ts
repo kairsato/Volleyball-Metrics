@@ -54,6 +54,17 @@ export interface Job {
   // before then.
   needs_player_id: boolean;
   needs_scoring_review: boolean;
+  // True only once the user has explicitly confirmed a real scoring result -
+  // unlike needs_scoring_review, "nothing to review yet" is NOT confirmed.
+  // The Setup tab locks Player Identification behind this.
+  scoring_confirmed: boolean;
+  // False both when nothing's been calibrated yet AND when a calibration
+  // exists but is still an unreviewed suggestion (e.g. from the Court
+  // Identification panel's "Try automatic detection") - see
+  // Backend/API/schemas.JobOut.court_calibration_confirmed. The Setup tab is
+  // a strict chain (Court, then Scoring, then Player Identification); this
+  // locks the second link.
+  court_calibration_confirmed: boolean;
   winner_team_name: string | null;
   // The other registered team's name - null unless scoring is configured
   // with two named teams and a winner has been determined. See
@@ -78,12 +89,12 @@ export interface Player {
   stable_id: number;
   name: string | null;
   appearances: number;
-  thumbnail_base64: string | null;
-  // Only set when the thumbnail frame has another player's box crowding
-  // into the crop - a copy of thumbnail_base64 with a white highlight box
-  // around the actual subject. Only ever used on the player-identification
-  // page's still-unnamed tiles; everywhere else shows thumbnail_base64.
-  identification_thumbnail_base64: string | null;
+  // Whether api.playerThumbnailUrl(jobId, stable_id) will actually return
+  // an image for this player - false only for ignored detections, which
+  // never get one. The photo itself never rides along in this payload
+  // (decoding it is a video seek) - a tile fetches it lazily via that URL
+  // instead, so only the ones actually on screen cost anything.
+  has_thumbnail: boolean;
   thumbnail_frame_idx: number | null;
   thumbnail_timestamp_s: number | null;
   ignored: boolean;
@@ -100,6 +111,11 @@ export interface CandidateMatch {
 // of these" unit - see API/services/players.build_candidate_groups.
 export interface CandidateGroup {
   stable_ids: number[];
+  // The same members split into the sub-groups that were joined on strong
+  // evidence - each is very likely one person. The group is those sub-groups
+  // joined further because nothing better was left, so the boundary between
+  // parts is where to look if the group turns out to hold two people.
+  parts: number[][];
   // The weakest link holding the group together, not the strongest.
   confidence: number;
   // Set when some member is already named, which makes that name the
@@ -119,6 +135,21 @@ export interface PlayersListOut {
   // Whether the user has explicitly signed off on this video's player
   // identification - same pattern as ScoreConfig.confirmed.
   confirmed: boolean;
+}
+
+// Which detections were on each half of the court during one set - "a" is
+// the half with court x below the net (the one containing the baseline the
+// user marked), "b" the other half. Which side of the photo that is depends
+// on the camera. See Backend/API/services/score.player_sides_per_set.
+export interface SetSides {
+  set_index: number;
+  a: number[];
+  b: number[];
+}
+
+export interface PlayerSidesOut {
+  job_id: string;
+  sets: SetSides[];
 }
 
 export interface NamesUpdateOut {
@@ -214,6 +245,17 @@ export interface CalibrationPointsOut {
   // ground truth to validate against otherwise.
   camera_pose_reprojection_error_px: number | null;
   predicted: PredictedCourtGeometry | null;
+}
+
+// POST .../calibration/auto's response - same shape as CalibrationPointsOut
+// plus per-point model confidence. Always comes back with confirmed: false
+// (see Backend/API/routers/calibration_router.auto_detect) - a starting
+// suggestion to review/adjust, never a final answer.
+export interface CalibrationAutoDetectOut extends CalibrationPointsOut {
+  // 0-1, keyed by middle_left/middle_right/far_left/far_right - not a
+  // reliable "trust this point" signal on its own (a wrong point can still
+  // score high), but still worth flagging an obviously low one.
+  confidences: Record<string, number>;
 }
 
 export interface WarmupConfig {
@@ -382,47 +424,12 @@ export interface MatchupOut {
   caveats: string[];
 }
 
-export type ScoreMethod = "none" | "manual" | "automatic" | "ocr";
-
-export interface OcrRegion {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export interface OcrDetection {
-  text: string;
-  // 0-1, easyocr's own confidence for this one detection - not tied to
-  // whether it ended up being picked as the left/right digit at all (see
-  // ScoreRegionTestResult), just how sure the model was it read `text`
-  // correctly.
-  confidence: number;
-}
-
-// One-off "Test frame" read of a single exact frame/region - see
-// Backend/API/score_cv.py's test_region and the Setup tab's Scoreboard
-// Identification Region dialog, which calls this before a region is even
-// saved so a human can sanity-check it against a real frame first.
-export interface ScoreRegionTestResult {
-  left: number | null;
-  left_confidence: number | null;
-  right: number | null;
-  right_confidence: number | null;
-  // Every raw detection in the crop, not just the two picked out as
-  // left/right - shows what the model actually saw (a misread digit, a
-  // stray label, nothing at all) even when left/right come back null.
-  detections: OcrDetection[];
-}
+export type ScoreMethod = "none" | "manual" | "automatic";
 
 export interface ScoreConfig {
   method: ScoreMethod;
   team_x_id: string | null;
   team_y_id: string | null;
-  ocr_region: OcrRegion | null;
-  // Only meaningful for method "ocr" - flips which geometric side the
-  // left-read digit is treated as belonging to.
-  cv_reverse_direction: boolean;
   // Only meaningful for method "automatic" - flips which geometric side
   // (court x < 9m vs >= 9m) the ball-tracking serving-side heuristic treats
   // as "A" vs "B".
@@ -432,17 +439,11 @@ export interface ScoreConfig {
   // side, by assuming sides simply alternate each set from the nearest set
   // that did resolve.
   match_alternating_sides: boolean;
-  // Minimum OCR confidence (0-1) a digit-run detection needs before it
-  // counts at all - a detection below this is treated the same as that
-  // side not having been read, rather than trusting a low-confidence
-  // guess. Also what the Scoreboard Identification Region dialog's own
-  // "Test frame" button uses, so a test read previews real behavior.
-  ocr_min_confidence: number;
   compute_status: "idle" | "computing" | "done" | "error";
   compute_error: string | null;
   // Whether the user has explicitly signed off on the scoring shown in
   // the track editor - persisted so it survives a reload, and drives the
-  // Setup tab's "Done"/"Needs attention" chip for Scoring Determination.
+  // Setup tab's "Done"/"Needs attention" chip for Scoring Identification.
   confirmed: boolean;
 }
 
@@ -460,16 +461,16 @@ export interface RallyWinner {
   set_index: number;
   winner: "x" | "y" | null;
   confidence: "auto" | "manual" | "uncertain";
-  // The raw digits the Computer Vision method actually read for this
-  // rally, if any - a reference only, never required for winner/
-  // confidence above. Always null for manual/automatic-method rallies.
-  cv_left: number | null;
-  cv_right: number | null;
 }
 
 export interface ScoreResult {
   sets: Set[];
   rallies: RallyWinner[];
+  // True when the last automatic run had no named players to tell which team
+  // is on which side, so it assumed team 1 started on the first side and the
+  // teams swap each set. The winners are then only as good as that guess -
+  // "Invert side" flips it. See Backend/API/services/score.compute_automatic.
+  sides_assumed: boolean;
 }
 
 export interface ScoreOut {
@@ -632,10 +633,13 @@ export interface PlayerProfile {
 }
 
 // The lightweight slice PlayersPage's grid needs - no per-game breakdown,
-// radar, or quality.
+// radar, or quality. The photo isn't inlined: the job/stable_id pair names
+// the per-job thumbnail endpoint (api.playerThumbnailUrl) for a lazy <img>,
+// both null when no game with a source video still on disk has this player.
 export interface PlayerProfileSummary {
   name: string;
-  thumbnail_base64: string | null;
+  thumbnail_job_id: string | null;
+  thumbnail_stable_id: number | null;
   total_hits: number;
   rallies_participated: number;
   game_count: number;

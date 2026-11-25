@@ -5,7 +5,7 @@ team_roster.py's persistent named groups - this module is what actually
 attributes a geometric side to one of those named teams, one set at a
 time, since sides can swap between sets.
 
-Four methods, chosen per video in score_config.json:
+Three methods, chosen per video in score_config.json:
   - "none": feature unused for this video.
   - "manual": every rally starts unassigned; a human fills in winners and
     set boundaries entirely by hand via the Setup tab's track editor.
@@ -14,37 +14,37 @@ Four methods, chosen per video in score_config.json:
     output onto the two chosen named teams per set (config's
     match_alternating_sides fills in any set that mapping couldn't resolve
     on its own by alternating from the nearest set that could).
-  - "ocr" (displayed as "Computer Vision" in the UI, since general OCR
-    turned out to be the right tool after two pretrained digit-detection
-    models both failed on real footage - see score_cv.py): reads a
-    user-marked scoreboard region frame-by-frame near each rally's end and
-    diffs the two numbers found there.
+
+A scoreboard-OCR method ("Computer Vision") used to exist here too, reading
+a user-marked scoreboard region frame-by-frame - removed as untested/
+unreliable on real footage rather than kept as a second, weaker option
+alongside the heuristic one.
 
 Whichever method populates score_result.json, it's always a starting point
 a human can review and correct through the same track editor - the user
-explicitly wants scrubbing/correction available even for the automatic
-methods, since neither is ground truth.
+explicitly wants scrubbing/correction available even for automatic, since
+it's never ground truth.
 """
 
+import bisect
 import json
+import sys
 from pathlib import Path
 from typing import Optional
 
 from .. import config
 from . import teams
-from .players import load_names
+from .players import load_names, load_player_positions
 
 SCORE_CONFIG_NAME = "score_config.json"
 SCORE_RESULT_NAME = "score_result.json"
 
-METHODS = ("none", "manual", "automatic", "ocr")
+METHODS = ("none", "manual", "automatic")
 
 DEFAULT_CONFIG = {
     "method": "none",
     "team_x_id": None,
     "team_y_id": None,
-    "ocr_region": None,
-    "cv_reverse_direction": False,
     # Only meaningful for method "automatic": teams.infer_rally_winners's
     # geometric side ("A" for court x < 9m, "B" otherwise) flipped once,
     # for when that raw mapping runs backwards for this video's camera/
@@ -59,13 +59,6 @@ DEFAULT_CONFIG = {
     # assuming sides simply alternate each set from the nearest set that
     # did resolve, rather than leaving every rally in it unattributed.
     "match_alternating_sides": True,
-    # Minimum easyocr confidence (0-1) a digit-run detection needs before
-    # score_cv counts it at all - a detection below this is treated the
-    # same as not having read that side, rather than trusting a low-
-    # confidence guess. Defaults to 0 (no filtering) so an existing video's
-    # behavior doesn't silently change on upgrade; user-adjustable from the
-    # Scoreboard Identification Region dialog.
-    "ocr_min_confidence": 0.0,
     "compute_status": "idle",
     "compute_error": None,
     # Set once the user has explicitly signed off on the scoring shown in
@@ -92,8 +85,17 @@ def _load_json(path: Path):
 
 
 def load_config(output_path: Path) -> dict:
-    saved = _load_json(output_path / SCORE_CONFIG_NAME)
-    return {**DEFAULT_CONFIG, **(saved or {})}
+    saved = _load_json(output_path / SCORE_CONFIG_NAME) or {}
+    merged = {**DEFAULT_CONFIG, **saved}
+    # Backward compatibility for a job configured with the now-removed "ocr"
+    # method (and its now-removed ocr_region/cv_reverse_direction/
+    # ocr_min_confidence fields, harmlessly carried forward here but no
+    # longer read by anything) - falls back to "manual" rather than "none"
+    # so any rallies score_cv already found stay visible/correctable in the
+    # track editor instead of disappearing behind "pick a method" again.
+    if merged["method"] not in METHODS:
+        merged["method"] = "manual"
+    return merged
 
 
 def save_config(output_path: Path, config_update: dict) -> dict:
@@ -145,9 +147,8 @@ def build_sets_from_boundaries(rallies: list[dict], split_after: set[int]) -> li
 
 
 def update_set_boundary(output_path: Path, rally_index: int, split: bool) -> dict:
-    """Toggles a set split immediately after rally_index. Used directly by
-    the manual track editor, and by score_cv.compute_cv to lay down boundaries it
-    infers from the scoreboard resetting to 0-0."""
+    """Toggles a set split immediately after rally_index - used directly by
+    the manual track editor."""
     rallies = load_rallies(output_path)
     result = load_result(output_path) or default_sets(rallies)
 
@@ -172,8 +173,7 @@ def update_set_boundary(output_path: Path, rally_index: int, split: bool) -> dic
     winners_by_rally = {r["rally_index"]: r for r in result["rallies"]}
     new_rallies = [
         {
-            # Carries forward anything else already on the record (e.g.
-            # score_cv.py's cv_left/cv_right reference digits) - only
+            # Carries forward anything else already on the record - only
             # set_index/winner/confidence actually need to change when a
             # boundary moves.
             **winners_by_rally.get(r["rally_index"], {}),
@@ -185,13 +185,16 @@ def update_set_boundary(output_path: Path, rally_index: int, split: bool) -> dic
         for r in rallies
     ]
 
-    return save_result(output_path, {"sets": sets, "rallies": new_rallies})
+    # Anything else on the record (see compute_automatic's sides_assumed)
+    # describes how the winners were derived, not where the set boundaries
+    # sit, so it survives a boundary moving.
+    return save_result(output_path, {**result, "sets": sets, "rallies": new_rallies})
 
 
 def set_rally_winner(output_path: Path, rally_index: int, winner: Optional[str]) -> dict:
     """winner is "x", "y", or None - a manual override, usable regardless of
     which method originally populated the result (corrections apply to
-    automatic/ocr output too, not just "manual" mode)."""
+    automatic output too, not just "manual" mode)."""
     rallies = load_rallies(output_path)
     result = load_result(output_path) or default_sets(rallies)
 
@@ -207,7 +210,7 @@ def set_rally_winner(output_path: Path, rally_index: int, winner: Optional[str])
 def reset_winners(output_path: Path) -> dict:
     """"Reset All Scores" - clears every rally's winner (winner=None)
     without touching set boundaries, regardless of which method (manual,
-    automatic, ocr) originally populated them. confidence goes to
+    automatic) originally populated them. confidence goes to
     "uncertain" rather than "manual": this is a deliberate "needs review"
     state, not an untouched-since-the-start one, and "uncertain" is what
     actually blocks Confirm Scoring (see SetsList's confirmDisabled on the
@@ -342,13 +345,90 @@ def _fill_unattributed_sets_by_alternation(
     return filled
 
 
+def player_sides_per_set(output_path: Path) -> list[dict]:
+    """[{"set_index": int, "a": [stable_id, ...], "b": [stable_id, ...]}, ...]
+    - which side of the net (teams.NET_X_M; "a" is court x < 9m) each
+    detection was on during each set, for Player Identification's side/set
+    filter. Sides swap between sets, so a detection is placed per set rather
+    than once for the whole video.
+
+    Deliberately different from attribute_sides_per_set/teams.assign_teams,
+    which answer "which named team is on which side": this is keyed by the RAW
+    stable_id (not the canonical id names collapse onto) and keeps ignored
+    detections in, because the review page filters every tile it shows -
+    unidentified, identified and ignored alike - and has to be able to place
+    a fragment that hasn't been named yet.
+
+    A detection lands on exactly one side per set - the one it spent most of
+    that set's frames on, since players rarely cross the net - and only once
+    it has at least teams.MIN_SAMPLES_PER_PLAYER frames in the set, the same
+    floor the rest of the team logic uses. Anything thinner is left out of
+    that set rather than guessed at; the review page's unfiltered view still
+    shows it.
+
+    Only frames inside a set's own rally span count (first rally's start to
+    last rally's end), so the break between sets - when teams walk to the
+    other end - never pollutes either side. With no scoring result at all the
+    whole video is treated as a single set 0."""
+    rallies = load_rallies(output_path)
+    result = load_result(output_path)
+
+    windows: list[tuple[int, int, int]] = []
+    if result and result.get("sets") and rallies:
+        for match_set in result["sets"]:
+            # Clamped the same way attribute_sides_per_set does - a saved set
+            # can point past the end of a since-regenerated rally list.
+            if match_set["start_rally_index"] >= len(rallies):
+                continue
+            end_rally_index = min(match_set["end_rally_index"], len(rallies) - 1)
+            windows.append(
+                (
+                    rallies[match_set["start_rally_index"]]["start_frame"],
+                    rallies[end_rally_index]["end_frame"],
+                    match_set["set_index"],
+                )
+            )
+    else:
+        windows.append((0, sys.maxsize, 0))
+    windows.sort()
+    starts = [w[0] for w in windows]
+
+    # (set_index, stable_id) -> [frames on side A, frames on side B]
+    tally: dict[tuple[int, int], list[int]] = {}
+    for frame in load_player_positions(output_path):
+        frame_idx = frame["frame_idx"]
+        slot = bisect.bisect_right(starts, frame_idx) - 1
+        if slot < 0 or frame_idx > windows[slot][1]:
+            continue
+        set_index = windows[slot][2]
+        for p in frame.get("players", []):
+            # Foot point, not box centre - see teams.assign_teams for why the
+            # centre puts people on the wrong side of the net.
+            court = p.get("court_ground") or p.get("court")
+            if not court:
+                continue
+            counts = tally.setdefault((set_index, p["stable_id"]), [0, 0])
+            counts[0 if court[0] < teams.NET_X_M else 1] += 1
+
+    sides: dict[int, dict[str, list[int]]] = {set_index: {"a": [], "b": []} for _, _, set_index in windows}
+    for (set_index, stable_id), (on_a, on_b) in tally.items():
+        if on_a + on_b < teams.MIN_SAMPLES_PER_PLAYER:
+            continue
+        sides[set_index]["a" if on_a >= on_b else "b"].append(stable_id)
+
+    return [
+        {"set_index": set_index, "a": sorted(sides[set_index]["a"]), "b": sorted(sides[set_index]["b"])}
+        for set_index in sorted(sides)
+    ]
+
+
 def resolve_rally_range(
     output_path: Path, range_type: str, range_start: Optional[int], range_end: Optional[int]
 ) -> Optional[tuple[int, int]]:
     """Converts the Score tab's range picker (Match / Sets / Rallies, each
     with an inclusive 0-based start/end) into a (start_rally_index,
-    end_rally_index) bound that compute_automatic/score_cv.compute_cv restrict
-    themselves to - None means the whole match. "sets" is resolved
+    end_rally_index) bound that compute_automatic restricts itself to -
+    None means the whole match. "sets" is resolved
     against whatever sets currently exist in score_result.json, so
     re-running detection over "Sets 1-3" only touches the rallies that are
     actually in those sets right now."""
@@ -432,13 +512,19 @@ def compute_summary(output_path: Path) -> dict:
     than guessing."""
     cfg = load_config(output_path)
     if cfg["method"] == "none":
-        return {"needs_review": False, "winner_team_name": None, "loser_team_name": None}
+        return {"needs_review": False, "confirmed": False, "winner_team_name": None, "loser_team_name": None}
 
     result = load_result(output_path)
     if result is None:
-        return {"needs_review": False, "winner_team_name": None, "loser_team_name": None}
+        return {"needs_review": False, "confirmed": False, "winner_team_name": None, "loser_team_name": None}
 
-    needs_review = not cfg.get("confirmed", False)
+    # Unlike needs_review above (False whenever there's simply nothing to
+    # review - no method chosen, no result yet), this is only ever True once
+    # a human has actually signed off on a real result. It's what gates
+    # Player Identification behind Scoring Identification in the Setup tab:
+    # "nothing to review" must not read as "done".
+    confirmed = bool(cfg.get("confirmed", False))
+    needs_review = not confirmed
 
     set_wins = {"x": 0, "y": 0}
     for match_set in result["sets"]:
@@ -471,7 +557,12 @@ def compute_summary(output_path: Path) -> dict:
         # unregistered opponent as a same-named win.
         loser_team_name = teams_by_id.get(loser_team_id) if loser_team_id is not None else None
 
-    return {"needs_review": needs_review, "winner_team_name": winner_team_name, "loser_team_name": loser_team_name}
+    return {
+        "needs_review": needs_review,
+        "confirmed": confirmed,
+        "winner_team_name": winner_team_name,
+        "loser_team_name": loser_team_name,
+    }
 
 
 def compute_automatic(output_path: Path, rally_range: Optional[tuple[int, int]] = None) -> dict:
@@ -488,8 +579,25 @@ def compute_automatic(output_path: Path, rally_range: Optional[tuple[int, int]] 
 
     ab_winners = teams.infer_rally_winners(output_path, invert_side=cfg.get("invert_side", False))
     attribution = attribute_sides_per_set(output_path, rallies, sets, cfg["team_x_id"], cfg["team_y_id"])
+
+    # Working out which named team is on which side comes from where that
+    # team's NAMED players stood, so with nobody named yet - the normal case
+    # now that scoring is confirmed before Player Identification - no set can
+    # be placed at all, and every rally used to come back unattributed even
+    # though the ball tracking had picked a winning side for all of them.
+    # Rather than give up, anchor the first set with an explicit assumption
+    # (team x on side A, side A being court x < the net) and let the usual
+    # set-by-set alternation carry it forward. It is a coin flip on which team
+    # really started where, so the result is flagged (see sides_assumed) and
+    # the "Invert side" setting flips it; any named players later take over
+    # the next time this runs.
+    sides_assumed = bool(sets) and all(attr.get("A") is None for attr in attribution.values())
+    if sides_assumed:
+        attribution[sets[0]["set_index"]] = {"A": "x", "B": "y"}
+
     if cfg.get("match_alternating_sides", True):
         attribution = _fill_unattributed_sets_by_alternation(sets, attribution)
+    result["sides_assumed"] = sides_assumed
 
     set_by_rally = {}
     for match_set in sets:

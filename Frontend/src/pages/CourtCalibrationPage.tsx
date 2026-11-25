@@ -47,7 +47,7 @@ export function CourtCalibrationPage({ onJobUpdated }: CourtCalibrationPageProps
   }, [jobId]);
 
   useEffect(() => {
-    document.title = job ? `${job.original_filename} · Court Calibration` : "Court Calibration";
+    document.title = job ? `${job.original_filename} · Court Identification` : "Court Identification";
     return () => {
       document.title = "Volleyball Metrics";
     };
@@ -61,7 +61,7 @@ export function CourtCalibrationPage({ onJobUpdated }: CourtCalibrationPageProps
     return (
       <Box sx={{ maxWidth: 560 }}>
         <Alert severity="warning" sx={{ mb: 2 }}>
-          This video hasn't finished processing yet, so court calibration isn't available.
+          This video hasn't finished processing yet, so court identification isn't available.
         </Alert>
         <Button variant="contained" onClick={() => navigate(`/game?job=${jobId}`)}>
           Back to game

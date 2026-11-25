@@ -17,12 +17,14 @@ const APP_BAR_HEIGHT_PX = 64;
 const PAGE_PADDING_PX = 40; // matches AppContent's `p: 5` (5 * 8px) in App.tsx
 const PAGE_CONTENT_HEIGHT = `calc(100vh - ${APP_BAR_HEIGHT_PX + PAGE_PADDING_PX * 2}px)`;
 
-// The other full page a Setup card (see SetupTab.tsx) links to - a "back to
-// results" header plus ScoreSection filling the rest of the page. Unlike
-// Player Identification, the video preview stays here: judging who won a
-// rally means actually watching it, not just picking from a list. Scoring
-// never changes the job's own status (only names/redoing calibration do),
-// so unlike the sibling pages there's no onJobUpdated to thread through.
+// Scoring Identification - the second link of the Setup chain (see
+// SetupTab.tsx): a "back to results" header plus ScoreSection filling the
+// rest of the page. Unlike Player Identification, the video preview stays
+// here: judging who won a rally means actually watching it, not just
+// picking from a list. Scoring never changes the job's own status (only
+// names/redoing calibration do), so unlike the sibling pages there's no
+// onJobUpdated to thread through. Confirming it is what unlocks Player
+// Identification, which uses the sets defined here.
 export function ScoringDeterminationPage() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -134,7 +136,7 @@ export function ScoringDeterminationPage() {
   const hitTimestamps = useMemo(() => flatEvents.map((e) => e.timestamp_s), [flatEvents]);
 
   useEffect(() => {
-    document.title = job ? `${job.original_filename} · Scoring Determination` : "Scoring Determination";
+    document.title = job ? `${job.original_filename} · Scoring Identification` : "Scoring Identification";
     return () => {
       document.title = "Volleyball Metrics";
     };
@@ -169,6 +171,24 @@ export function ScoringDeterminationPage() {
         </Alert>
         <Button variant="contained" onClick={() => navigate(`/game?job=${jobId}`)}>
           Back to game
+        </Button>
+      </Box>
+    );
+  }
+
+  // Rally winners derived from serve direction (the "Heuristic" method) and
+  // any court-relative reasoning both depend on the court boundary - locked
+  // until that's confirmed (the first link of the Setup chain, see
+  // SetupTab.tsx), so this doesn't need redoing once calibration changes.
+  if (!job.court_calibration_confirmed) {
+    return (
+      <Box sx={{ maxWidth: 560 }}>
+        <Alert severity="warning" sx={{ mb: 2 }}>
+          Scoring Identification is locked until Court Identification is confirmed - reviewing that
+          first avoids doing this work twice.
+        </Alert>
+        <Button variant="contained" onClick={() => navigate(`/game/setup/court-calibration?job=${jobId}`)}>
+          Go to Court Identification
         </Button>
       </Box>
     );

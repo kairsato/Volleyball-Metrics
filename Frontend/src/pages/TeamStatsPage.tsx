@@ -131,7 +131,7 @@ export function TeamStatsPage() {
         </>
       ) : (
         <Alert severity="info" sx={{ mb: 3 }}>
-          No scored games yet for {stats.team_name} - configure Scoring (Setup tab → Scoring Determination) with
+          No scored games yet for {stats.team_name} - configure Scoring (Setup tab → Scoring Identification) with
           this team on at least one game to see a win/loss record and win-rate radar here.
         </Alert>
       )}

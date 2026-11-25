@@ -81,18 +81,24 @@ function TeamMemberStrip({ players, thumbnailsByName }: { players: string[]; thu
 
 // Only needs names + thumbnails, not full stats, so this skips the
 // heavier getResults call the Players page's aggregation makes - a plain
-// getPlayers per completed job already carries both.
+// getPlayers per completed job already carries both. getPlayers itself is
+// metadata-only now (see players.list_players), so this builds lazy
+// thumbnail URLs instead of collecting base64 - PlayerPhotoCarousel only
+// ever decodes the one actually showing, and never anyone's ignored or
+// still-unidentified fragments at all.
 async function loadThumbnailsByName(completeJobs: Job[]): Promise<Map<string, string[]>> {
-  const perJob = await Promise.all(completeJobs.map((job) => api.getPlayers(job.id).catch(() => null)));
+  const perJob = await Promise.all(
+    completeJobs.map((job) => api.getPlayers(job.id).then((res) => ({ job, res })).catch(() => null)),
+  );
 
   const byName = new Map<string, string[]>();
-  for (const res of perJob) {
-    if (!res) continue;
-    for (const p of res.players) {
+  for (const entry of perJob) {
+    if (!entry) continue;
+    for (const p of entry.res.players) {
       const name = p.name?.trim();
-      if (!name || p.ignored || !p.thumbnail_base64) continue;
+      if (!name || p.ignored || !p.has_thumbnail) continue;
       if (!byName.has(name)) byName.set(name, []);
-      byName.get(name)!.push(p.thumbnail_base64);
+      byName.get(name)!.push(api.playerThumbnailUrl(entry.job.id, p.stable_id));
     }
   }
   return byName;

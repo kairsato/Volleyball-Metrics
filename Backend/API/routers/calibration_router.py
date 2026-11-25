@@ -1,12 +1,13 @@
 from pathlib import Path
 
+import cv2
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import Response
 
 from .. import config
-from ..services import calibration
+from ..services import calibration, court_autocalibration
 from ..jobs import store
-from ..schemas import CalibrationConfirmIn, CalibrationIn, CalibrationPointsOut, Point
+from ..schemas import CalibrationAutoDetectOut, CalibrationConfirmIn, CalibrationIn, CalibrationPointsOut, Point
 
 router = APIRouter(prefix="/api/jobs/{job_id}/calibration", tags=["calibration"])
 
@@ -118,6 +119,68 @@ async def set_points(job_id: str, body: CalibrationIn):
     # keeps that logic in one place instead of duplicating it here.
     existing = calibration.existing_points(output_path, width, height)
     return _points_out(job_id, existing)
+
+
+@router.post("/auto", response_model=CalibrationAutoDetectOut)
+async def auto_detect(job_id: str):
+    """Runs the trained court-keypoint model against this job's calibration
+    frame and, if it finds a court, saves the result as a starting
+    suggestion - same shape as a human placing all 4 points by hand, with
+    net height defaulted to men's height (see calibration.DEFAULT_NET_HEIGHT_M)
+    rather than asking for it up front too. Always left UNCONFIRMED though
+    (see court_autocalibration.py's module docstring): net corners are
+    reliably accurate, but the baseline corners are only as good as whether
+    they happen to fall inside the frame, so a human still has to review
+    it - drag anything that looks off, then confirm - through the normal
+    calibration panel before anything downstream (recalibration, stats)
+    trusts it."""
+    _require_job(job_id)
+    video_path = _video_or_404(job_id)
+    output_path = config.output_dir(job_id)
+    width, height = calibration.frame_size(video_path)
+
+    cap = cv2.VideoCapture(str(video_path))
+    try:
+        success, frame = cap.read()
+    finally:
+        cap.release()
+    if not success:
+        raise HTTPException(status_code=422, detail="Could not read a frame from this job's video.")
+
+    detection = court_autocalibration.detect_calibration_points(frame)
+    if detection is None:
+        raise HTTPException(
+            status_code=422, detail="Automatic detection didn't find a court in this frame - calibrate manually."
+        )
+
+    points = detection["points"]
+    # Left at the same fixed, untouched-preset position a brand new,
+    # never-calibrated job's net-top always starts at (see
+    # calibration.save's own comment on why this exact grid, not one
+    # relative to these detected ground points, is what "untouched" is
+    # compared against) - the model doesn't predict net-top at all, and a
+    # human wanting height/ball-height estimation still has to drag it onto
+    # the real net themselves, same as any other job.
+    defaults = calibration.default_points(width, height)
+    net_top_left, net_top_right = defaults["net_top_left"], defaults["net_top_right"]
+
+    calibration.save(
+        output_path,
+        points["middle_left"], points["middle_right"], points["far_left"], points["far_right"],
+        (net_top_left["x"], net_top_left["y"]), (net_top_right["x"], net_top_right["y"]),
+        calibration.DEFAULT_NET_HEIGHT_M,
+        width, height,
+    )
+    # save() always marks a fresh save confirmed (its own "one save =
+    # locked" rule) - undo that immediately so this stays a suggestion
+    # pending human review, exactly like "Redo Court Identification" leaves
+    # an existing calibration unlocked without touching its points.
+    calibration.set_confirmed(output_path, False)
+
+    store.mark_stage_complete(job_id, "court_calibration")
+
+    existing = calibration.existing_points(output_path, width, height)
+    return CalibrationAutoDetectOut(**_points_out(job_id, existing).model_dump(), confidences=detection["confidences"])
 
 
 @router.put("/confirm", response_model=CalibrationPointsOut)

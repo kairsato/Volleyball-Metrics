@@ -15,6 +15,7 @@ STATS_NAME = "player_stats.json"
 ACTIONS_NAME = "actions.json"
 GROUPED_ACTIONS_NAME = "actions_grouped.json"
 CANDIDATE_MATCHES_NAME = "player_candidate_matches.json"
+CANDIDATE_GROUPS_NAME = "player_candidate_groups.json"
 THUMBNAIL_CACHE_NAME = "player_thumbnails_cache.json"
 PLAYER_CONFIG_NAME = "player_config.json"
 
@@ -66,6 +67,33 @@ def load_player_positions(output_path: Path) -> list[dict]:
     if not positions_file.exists():
         return []
     return _load_player_positions_cached(str(positions_file), positions_file.stat().st_mtime_ns)
+
+
+@functools.lru_cache(maxsize=16)
+def _ranked_candidates_cached(
+    positions_path_str: str, mtime_ns: int, frame_size: Optional[tuple[float, float]]
+) -> dict[int, list[dict]]:
+    """Cached counterpart to _ranked_candidates_per_player, keyed the same
+    way _load_player_positions_cached is. The ranking pass is a pure-Python
+    scan over every frame's every detection - on a fragmented job (hundreds
+    of stable_ids) it's genuinely on the order of a second, not free. That
+    was fine when list_players only ever ran it once per page load; now
+    that thumbnail generation happens per-player, on demand
+    (get_player_thumbnail), re-running it on every single lazily-loaded
+    tile would turn a page that scrolls through hundreds of fragments into
+    hundreds of one-second stalls instead of the handful of real video
+    seeks it should actually cost."""
+    positions = _load_player_positions_cached(positions_path_str, mtime_ns)
+    return _ranked_candidates_per_player(positions, frame_size)
+
+
+def ranked_candidates(video_path: Path, output_path: Path) -> dict[int, list[dict]]:
+    positions_file = output_path / PLAYER_POSITIONS_NAME
+    if not positions_file.exists():
+        return {}
+    return _ranked_candidates_cached(
+        str(positions_file), positions_file.stat().st_mtime_ns, _frame_size(video_path)
+    )
 
 
 # Bounds on height/width for a box to plausibly be a single standing/moving
@@ -689,93 +717,151 @@ def _save_thumbnail_cache(output_path: Path, cache: dict):
     cache_file.write_text(json.dumps(cache))
 
 
+def _positions_stamp(output_path: Path) -> Optional[int]:
+    positions_file = output_path / PLAYER_POSITIONS_NAME
+    return positions_file.stat().st_mtime_ns if positions_file.exists() else None
+
+
+def _cached_thumbnail_bytes(cached: dict, identification: bool) -> Optional[bytes]:
+    b64 = cached.get("identification_thumbnail_base64") if identification else None
+    b64 = b64 or cached.get("thumbnail_base64")
+    return base64.b64decode(b64) if b64 else None
+
+
 @ttl_cache()
-def list_players(video_path: Path, output_path: Path, with_thumbnails: bool = True) -> list[dict]:
-    """Every detection in the job, with a thumbnail for the ones a reviewer
-    still has to make a decision about. Ignored detections come back with
-    thumbnail_base64 None - see the loop below for why."""
-    positions = load_player_positions(output_path)
-    ranked = _ranked_candidates_per_player(positions, _frame_size(video_path))
+def list_players(video_path: Path, output_path: Path) -> list[dict]:
+    """Every detection in the job, as metadata only - no video decode, no
+    thumbnail. This used to also produce every non-ignored player's
+    thumbnail inline (a video seek + JPEG encode each), which meant the
+    identification page's very first paint had to wait on hundreds of seeks
+    for a fragmented job, and every byte of every one of those photos rode
+    along in this one JSON response even though a reviewer only ever looks
+    at whichever tiles are actually on screen. get_player_thumbnail below
+    now does that work, on demand, one player at a time, so the page can
+    render names/tiles immediately and let the browser's own lazy image
+    loading decide which photos are actually worth fetching.
+
+    The frame_idx/timestamp reported here come from the cached *chosen*
+    candidate when one exists (so the label matches whatever photo
+    eventually loads for that tile), falling back to the top of the ranking
+    otherwise - which is only ever off by a blur tie-break and self-corrects
+    the moment that player's thumbnail is actually requested."""
+    ranked = ranked_candidates(video_path, output_path)
     names = load_names(output_path)
     ignored = load_ignored(output_path)
-
-    # Extracting a thumbnail means opening the video and seeking to a
-    # specific frame - the single slowest part of this endpoint, and one
-    # that's completely wasted work on every repeat call (the Setup tab,
-    # PlayerReview, and the Stats page - which does this for every
-    # completed job at once) since the chosen frame/box for a given
-    # stable_id never changes once tracking has finished. Cache it to disk
-    # instead of re-seeking the video every time. Validity is keyed off the
-    # top of the (cheap, pure-Python) candidate ranking rather than the
-    # actually-chosen frame_idx, since the latter can depend on a blur
-    # comparison we'd rather not redo on every request just to find out the
-    # cache is still good - the ranking itself only changes if
-    # player_positions.json does (re-tracking), which a version bump above
-    # already guards against for logic-only changes.
-    cache = _load_thumbnail_cache(output_path) if with_thumbnails else {}
-    cache_dirty = False
+    cache = _load_thumbnail_cache(output_path)
 
     players = []
     for stable_id in sorted(ranked):
         candidates = ranked[stable_id]
         top_candidate = candidates[0]
-        thumbnail = None
-        identification_thumbnail = None
         chosen = top_candidate
 
-        # An ignored detection never gets a photo. It is excluded from stats
-        # and overlays already, and its tile exists only so a human can put
-        # it back - which the id, the timestamp and the whole-frame preview
-        # behind the tile's magnifier all answer without decoding anything
-        # up front. Generating one costs a video seek and rides back in the
-        # payload as base64, and auto-ignore routinely produces hundreds of
-        # these on a job whose court gate could not run at tracking time
-        # (see recalibrate_players), which is exactly the case where the
-        # page was slowest and the photos least worth having.
-        if with_thumbnails and stable_id not in ignored:
-            cache_key = str(stable_id)
-            cached = cache.get(cache_key)
-            if (
-                cached is not None
-                and cached.get("v") == THUMBNAIL_CACHE_VERSION
-                and cached.get("top_frame_idx") == top_candidate["frame_idx"]
-            ):
-                thumbnail = cached["thumbnail_base64"]
-                identification_thumbnail = cached.get("identification_thumbnail_base64")
-                chosen = next(
-                    (c for c in candidates if c["frame_idx"] == cached.get("chosen_frame_idx")), top_candidate
-                )
-            else:
-                chosen = _pick_best_source(video_path, candidates) or top_candidate
-                thumbnail = _extract_thumbnail(video_path, chosen["frame_idx"], chosen["box"])
-                if chosen["conflict"]:
-                    identification_thumbnail = _extract_identification_thumbnail(
-                        video_path, chosen["frame_idx"], chosen["box"]
-                    )
-                cache[cache_key] = {
-                    "thumbnail_base64": thumbnail,
-                    "identification_thumbnail_base64": identification_thumbnail,
-                    "top_frame_idx": top_candidate["frame_idx"],
-                    "chosen_frame_idx": chosen["frame_idx"],
-                    "v": THUMBNAIL_CACHE_VERSION,
-                }
-                cache_dirty = True
+        cached = cache.get(str(stable_id))
+        if (
+            cached is not None
+            and cached.get("v") == THUMBNAIL_CACHE_VERSION
+            and cached.get("top_frame_idx") == top_candidate["frame_idx"]
+        ):
+            chosen = next(
+                (c for c in candidates if c["frame_idx"] == cached.get("chosen_frame_idx")), top_candidate
+            )
 
         players.append({
             "stable_id": stable_id,
             "name": names.get(str(stable_id)),
             "appearances": chosen["appearances"],
-            "thumbnail_base64": thumbnail,
-            "identification_thumbnail_base64": identification_thumbnail,
+            # An ignored detection never gets a photo. It is excluded from
+            # stats and overlays already, and its tile exists only so a
+            # human can put it back - which the id, the timestamp and the
+            # whole-frame preview behind the tile's magnifier all answer
+            # without decoding anything at all. auto-ignore routinely
+            # produces hundreds of these on a job whose court gate could
+            # not run at tracking time (see recalibrate_players), which is
+            # exactly the case where generating a photo is least worth it.
+            "has_thumbnail": stable_id not in ignored,
             "thumbnail_frame_idx": chosen["frame_idx"],
             "thumbnail_timestamp_s": chosen["timestamp_s"],
             "ignored": stable_id in ignored,
         })
 
-    if cache_dirty:
-        _save_thumbnail_cache(output_path, cache)
-
     return players
+
+
+def get_player_thumbnail(
+    video_path: Path, output_path: Path, stable_id: int, identification: bool = False
+) -> Optional[bytes]:
+    """One player's thumbnail JPEG, decoded on demand - the per-player
+    counterpart to extract_player_frame, and what a tile's <img src=...>
+    now points at instead of a base64 blob baked into the /players payload
+    by the old list_players. Costs a video seek only for the player a
+    reviewer's browser actually decides to fetch (lazy-loaded, so mostly
+    just the tiles on screen), same principle as extract_player_frame.
+
+    identification=True asks for the spotlighted, white-boxed variant (see
+    _extract_identification_thumbnail) - only actually different from the
+    plain crop when the chosen frame has a conflicting second box, so a
+    request for a player with no conflict transparently falls back to the
+    plain thumbnail rather than the caller needing to know in advance which
+    variant exists.
+
+    Returns None if the player is ignored, unknown, or has no usable crop.
+    """
+    if stable_id in load_ignored(output_path):
+        return None
+
+    cache = _load_thumbnail_cache(output_path)
+    cache_key = str(stable_id)
+    cached = cache.get(cache_key)
+    positions_stamp = _positions_stamp(output_path)
+
+    # An entry stamped with the positions file it was cut from is still good
+    # for as long as that file is untouched, and vouching for itself this way
+    # is what lets a photo that is already on disk be served without the
+    # ranking pass below - which parses the whole positions file (100-250+ MB
+    # for a real match) and scans every frame just to re-derive the
+    # top_frame_idx it would then compare against. That was several seconds
+    # to fetch a few KB, per job, after every server restart.
+    if (
+        cached is not None
+        and cached.get("v") == THUMBNAIL_CACHE_VERSION
+        and positions_stamp is not None
+        and cached.get("positions_mtime_ns") == positions_stamp
+    ):
+        return _cached_thumbnail_bytes(cached, identification)
+
+    ranked = ranked_candidates(video_path, output_path)
+    candidates = ranked.get(stable_id)
+    if not candidates:
+        return None
+    top_candidate = candidates[0]
+
+    if cached is not None and cached.get("v") == THUMBNAIL_CACHE_VERSION and cached.get("top_frame_idx") == top_candidate["frame_idx"]:
+        # Validated the slow way (an entry from before it was stamped, or the
+        # positions file was rewritten without changing this player's best
+        # frame) - stamp it so the next request takes the fast path above.
+        cached["positions_mtime_ns"] = positions_stamp
+        _save_thumbnail_cache(output_path, cache)
+        return _cached_thumbnail_bytes(cached, identification)
+
+    chosen = _pick_best_source(video_path, candidates) or top_candidate
+    thumbnail = _extract_thumbnail(video_path, chosen["frame_idx"], chosen["box"])
+    identification_thumbnail = (
+        _extract_identification_thumbnail(video_path, chosen["frame_idx"], chosen["box"])
+        if chosen["conflict"] else None
+    )
+    cache[cache_key] = {
+        "thumbnail_base64": thumbnail,
+        "identification_thumbnail_base64": identification_thumbnail,
+        "top_frame_idx": top_candidate["frame_idx"],
+        "chosen_frame_idx": chosen["frame_idx"],
+        "positions_mtime_ns": positions_stamp,
+        "v": THUMBNAIL_CACHE_VERSION,
+    }
+    _save_thumbnail_cache(output_path, cache)
+
+    b64 = (identification_thumbnail if identification else None) or thumbnail
+    return base64.b64decode(b64) if b64 else None
 
 
 # Longest side of the whole-frame preview served behind a thumbnail's
@@ -959,13 +1045,77 @@ def _frames_by_stable_id(output_path: Path, wanted: set[int]) -> dict[int, set[i
     return frames
 
 
-def build_candidate_groups(output_path: Path) -> list[dict]:
-    """The candidate pairs (see load_candidate_matches) joined up into
-    groups of detections that are probably all one person, for the review UI
-    to offer as a single "name all of these at once" unit instead of making
-    a human rediscover the same grouping by eye across dozens of tiles.
+def _load_saved_candidate_groups(output_path: Path) -> Optional[list[dict]]:
+    """The groups the tracker built when it consolidated this job (see
+    PlayerDetection.tracker._group_identities), narrowed to what is still
+    worth showing. None when there aren't any - the job was consolidated
+    before that existed, or was too large for it - so the caller falls back
+    to joining the pair hints.
 
-    A group is only ever grown into a CLIQUE: two groups join only if every
+    Those groups are built once, over everything, and are not rebuilt as
+    names come in: what changes here is only which members are still worth
+    showing. Ignored identities drop out (the reviewer has already decided
+    about them), and a group left with fewer than two members is no longer a
+    grouping. Named members stay in the group but do not stop it being
+    offered: the review page only ever lists the still-unnamed ones, and a
+    group whose members carry one name suggests it for the rest.
+    """
+    groups_file = output_path / CANDIDATE_GROUPS_NAME
+    if not groups_file.exists():
+        return None
+
+    try:
+        saved = json.loads(groups_file.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+    # An empty file means "nothing was grouped", which for a job with any
+    # identities at all is the tracker declining (too many of them), not a
+    # finding.
+    if not saved:
+        return None
+
+    ignored = load_ignored(output_path)
+    names = load_names(output_path)
+
+    result = []
+    for group in saved:
+        parts = [[stable_id for stable_id in part if stable_id not in ignored] for part in group["parts"]]
+        parts = [part for part in parts if part]
+        stable_ids = sorted(stable_id for part in parts for stable_id in part)
+        if len(stable_ids) < 2:
+            continue
+
+        # One name among the members is the answer for the rest. Two different
+        # names means the reviewer has already said this group holds more than
+        # one person, so there is nothing to suggest.
+        named = {names[str(s)].strip() for s in stable_ids if names.get(str(s), "").strip()}
+
+        result.append({
+            "stable_ids": stable_ids,
+            "parts": parts,
+            "confidence": group["confidence"],
+            "suggested_name": next(iter(named)) if len(named) == 1 else None,
+        })
+
+    result.sort(key=lambda g: (-len(g["stable_ids"]), -g["confidence"]))
+    return result
+
+
+def build_candidate_groups(output_path: Path) -> list[dict]:
+    """Groups of detections that are probably all one person, for the review
+    UI to offer as a single "name all of these at once" unit instead of
+    making a human rediscover the same grouping by eye across dozens of
+    tiles.
+
+    Normally these are the groups the tracker built when it consolidated the
+    job (_load_saved_candidate_groups) - every identity is placed in one where
+    it can be, so the reviewer names a few dozen groups rather than hundreds
+    of tiles. Jobs consolidated before that existed get the older grouping
+    below, which joins the candidate pairs (see load_candidate_matches) and
+    leaves anything without a strong enough partner ungrouped.
+
+    In that older grouping a group is only ever grown into a CLIQUE: two groups join only if every
     cross-pair between them is itself a candidate match, not merely the one
     pair that happened to link them. Plain transitive chaining - A-B plus
     B-C gives {A, B, C} even though A and C were never matched - was tried
@@ -1003,6 +1153,10 @@ def build_candidate_groups(output_path: Path) -> list[dict]:
     some member has already been named - that member is the answer to "who
     are these people" already.
     """
+    saved = _load_saved_candidate_groups(output_path)
+    if saved is not None:
+        return saved
+
     matches = load_candidate_matches(output_path)
     if not matches:
         return []
@@ -1060,6 +1214,7 @@ def build_candidate_groups(output_path: Path) -> list[dict]:
                           if stable_id in named), None)
         result.append({
             "stable_ids": sorted(stable_ids),
+            "parts": [sorted(stable_ids)],
             "confidence": round(confidence[root], 3),
             "suggested_name": suggested,
         })
@@ -1068,6 +1223,30 @@ def build_candidate_groups(output_path: Path) -> list[dict]:
     # looking at first.
     result.sort(key=lambda g: (-len(g["stable_ids"]), -g["confidence"]))
     return result
+
+
+# How many frames two identities named the same may share before that counts
+# as a conflict. A few frames of overlap is what the tracker leaves behind
+# when it hands one person from one identity to the next - the old identity
+# lingers while the new one starts - so refusing it stops a reviewer naming
+# the fragments of one person the same. Two people genuinely on court
+# together share seconds to minutes of frames, not a blink, so a frame cap
+# alone separates the two.
+#
+# Deliberately a plain count with no test on the boxes. That was tried first
+# (the tracker's own duplicate test wants the boxes nearly coincident, IoU of
+# 0.40) and it kept refusing real handoffs: the tracker's boxes for one body
+# during a handoff can be clipped or partial. Measured on a real job, #124's
+# box was just the upper body inside #109's - same top-left corner, 60% of the
+# height - and scored a mean IoU of 0.38. The tracker's other condition, that
+# the overlap be under 2% of the SHORTER identity, failed five other handoffs
+# there, because the fragments are only 5-53 frames long. Both are the right
+# call for deciding automatically whether to merge; neither fits a check on a
+# human's own naming.
+#
+# Counted in logged frames, which is about 22.6 a second on the job above
+# (video frames are skipped), so 15 is roughly two thirds of a second.
+NAME_CONFLICT_MAX_SHARED_FRAMES = 15
 
 
 def find_simultaneous_name_conflicts(
@@ -1088,6 +1267,11 @@ def find_simultaneous_name_conflicts(
     already excluded from stats and overlays, so it isn't on court in any
     sense that matters.
 
+    Sharing NAME_CONFLICT_MAX_SHARED_FRAMES frames or fewer is not a conflict
+    either: that is the tracker handing one person from one identity to the
+    next (see that constant for why it is only a frame count), and refusing it
+    would stop a reviewer naming two halves of a person the same.
+
     Returns one entry per offending pair, with enough detail for the caller
     to point a human at the exact moment to look at.
     """
@@ -1106,7 +1290,7 @@ def find_simultaneous_name_conflicts(
         return []
 
     watched = {stable_id for ids in groups.values() for stable_id in ids}
-    frames: dict[int, set[int]] = {}
+    frames: dict[int, set[int]] = {}  # stable_id -> frames it appears in
     timestamps: dict[int, float] = {}
     for entry in load_player_positions(output_path):
         frame_idx = entry["frame_idx"]
@@ -1122,7 +1306,7 @@ def find_simultaneous_name_conflicts(
         for i in range(len(ids)):
             for j in range(i + 1, len(ids)):
                 shared = frames.get(ids[i], set()) & frames.get(ids[j], set())
-                if not shared:
+                if len(shared) <= NAME_CONFLICT_MAX_SHARED_FRAMES:
                     continue
                 first = min(shared)
                 conflicts.append({
