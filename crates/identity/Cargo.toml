@@ -1,0 +1,12 @@
+[package]
+name = "vball-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+nalgebra = "0.35.0"
+serde = { version = "1.0.230", features = ["derive"] }
+ts-rs = "12.0.1"
+vball-core.workspace = true
+vball-geometry.workspace = true

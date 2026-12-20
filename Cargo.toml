@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/media", "crates/vision", "crates/geometry", "crates/store", "crates/analyser", "crates/identity", "crates/events", "crates/stats", "crates/cli", "app"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "AGPL-3.0-only"
+
+[workspace.dependencies]
+vball-core = { path = "crates/core" }
+vball-media = { path = "crates/media" }
+vball-vision = { path = "crates/vision" }
+vball-geometry = { path = "crates/geometry" }
+vball-store = { path = "crates/store" }
+vball-analyser = { path = "crates/analyser" }
+vball-identity = { path = "crates/identity" }
+vball-events = { path = "crates/events" }
+vball-stats = { path = "crates/stats" }
+
+[profile.dev.package."*"]
+opt-level = 2

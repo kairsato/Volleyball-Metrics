@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Confirm the court</title>
+<style>
+  /* The same colours as the rest of the app; court.js passes on the theme chosen there. */
+  :root { --bg:#0d0f14; --panel:#151922; --field:#1d222d; --edge:#2f3746; --text:#edeff4; --dim:#98a1b3;
+          --accent:#38c6e8; --accent-text:#04222b; --line:#38e1ff; --net:#ff5fb0; --mark:#ffd84d; color-scheme:dark; }
+  @media (prefers-color-scheme: light) {
+    :root:not([data-theme]) { --bg:#f3f5f9; --panel:#fff; --field:#eef1f6; --edge:#d5dae4; --text:#131720; --dim:#596273;
+                              --accent:#06718a; --accent-text:#fff; --line:#0d8aa8; color-scheme:light; }
+  }
+  :root[data-theme="light"] { --bg:#f3f5f9; --panel:#fff; --field:#eef1f6; --edge:#d5dae4; --text:#131720; --dim:#596273;
+                              --accent:#06718a; --accent-text:#fff; --line:#0d8aa8; color-scheme:light; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; height:100vh;
+         display:flex; flex-direction:column; font-variant-numeric:tabular-nums; }
+  #prompt { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:6px 14px; font-size:16px; min-height:44px; }
+  header { display:flex; flex-wrap:wrap; gap:8px 16px; align-items:center; padding:8px 14px; background:var(--panel); }
+  main { flex:1; min-height:0; display:flex; }
+  #stage { flex:1; min-width:0; display:flex; align-items:center; justify-content:center; }
+  canvas#view { max-width:100%; max-height:100%; cursor:crosshair; }
+  aside { width:300px; padding:10px 14px; overflow:auto; background:var(--panel); }
+  select, input, button { background:var(--field); color:var(--text); border:1px solid var(--edge); border-radius:9px; padding:5px 11px; font:inherit; }
+  button { cursor:pointer; font-weight:500; } button.primary { background:var(--accent); border-color:var(--accent); color:var(--accent-text); font-weight:600; }
+  button:disabled { opacity:.45; cursor:default; }
+  svg circle { cursor:pointer; fill:#555c68; stroke:#aaa; stroke-width:.08; } svg circle.set { fill:var(--mark); }
+  svg circle.active { stroke:#fff; stroke-width:.25; fill:var(--line); }
+  svg text { fill:var(--dim); font-size:.8px; text-anchor:middle; pointer-events:none; }
+  .warn { color:#ff8c42; } .dim { color:var(--dim); } a { color:var(--line); }
+  body.inside #video, body.inside label:has(#video), body.inside header a { display:none; }
+  #plan, #zoom { max-width:100%; height:auto; }
+  #height { width:80px; } header a { margin-left:auto; }
+  #zoom { width:272px; height:200px; background:#000; border:1px solid var(--edge); border-radius:9px; }
+</style>
+<header>
+  <label>Video <select id="video"></select></label>
+  <label>Net height <input id="height" type="number" step="0.01" min="2" max="2.6"> m</label>
+  <button id="confirm" class="primary">Confirm court</button>
+  <label>Edit <select id="half"><option value="near">Near half</option><option value="far">Far half</option><option value="all">All points</option></select></label>
+  <button id="find" hidden title="Preview a fresh search without replacing the current court">Detect again</button>
+  <button id="next" hidden title="The search keeps a few courts that fit the picture. Step to the next one if this one is off.">Next guess</button>
+  <button id="clear">Clear points</button>
+  <button id="restore" disabled>Reset edits</button>
+  <button id="guide" aria-pressed="false" title="Shortcut: G">Guide line</button>
+  <button id="unguide">Remove guides</button>
+  <label>Space around picture <select id="margin">
+    <option value="0">none</option><option value="0.25">small</option><option value="0.5">medium</option>
+    <option value="1">large</option><option value="2">very large</option></select></label>
+  <span id="state"></span>
+  <a href="/">Ball labelling</a>
+</header>
+<div id="prompt"><span id="ask" role="status"></span><button id="skip" hidden>I can't see that one</button></div>
+<main>
+  <div id="stage"><canvas id="view" aria-label="Video frame. Choose a point on the diagram, then click it here."></canvas></div>
+  <aside>
+    <p class="dim">Drag the corners and net on the clearer half. The other half follows in perspective.
+    Choose All points for extra landmarks. Scroll to reach corners outside the picture.</p>
+    <svg id="plan" viewBox="-3 -2 15 22" width="272" height="380" role="group" aria-label="Court seen from above"></svg>
+    <p id="name"></p>
+    <canvas id="zoom" width="272" height="200" aria-hidden="true"></canvas>
+    <div id="result"></div>
+  </aside>
+</main>
+<script src="court.js"></script>
+</html>

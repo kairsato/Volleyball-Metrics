@@ -1,0 +1,15 @@
+[package]
+name = "vball-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+fast_image_resize = "6.2.0"
+ndarray = "0.17.2"
+ort = { version = "=2.0.0-rc.15", features = ["cuda", "directml", "preload-dylibs"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+toml = "1.2.3"
+vball-core.workspace = true

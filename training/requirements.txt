@@ -1,0 +1,10 @@
+# Development only: exporting and training models. The app never needs Python.
+# Python 3.12. Install torch from https://download.pytorch.org/whl/cu128 first:
+#   pip install torch==2.11.0 torchvision==0.26.0 --index-url https://download.pytorch.org/whl/cu128
+ultralytics==8.4.240
+rfdetr==1.13.2
+onnx==1.23.2
+onnxsim==0.8.1
+onnxruntime-gpu[cuda,cudnn]==1.32.0
+gdown==6.5.2
+pyyaml

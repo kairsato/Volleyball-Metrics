@@ -1,0 +1,12 @@
+# Copy to videos.toml and point at your own footage. videos.toml is not committed.
+# Videos with runs > 0 are test footage: never train on them.
+
+[[video]]
+id = "hall1-match1"
+path = "D:/footage/match1.mp4"
+hall = "H1"
+view = "end-line"
+# JSON listing when play happens: either {"segments": [{"state", "start_time_s", "end_time_s"}]}
+# or {"rallies": [{"start_time_s", "end_time_s"}]}.
+rallies = "D:/footage/match1-rallies.json"
+runs = 8

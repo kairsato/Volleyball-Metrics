@@ -1,0 +1,14 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "resources": {
+      "../target/release/vball-analyser.exe": "vball-analyser.exe",
+      "../target/release/DirectML.dll": "DirectML.dll",
+      "../models/manifest.toml": "models/manifest.toml",
+      "../LICENSE": "LICENSE"
+    },
+    "windows": { "nsis": { "installMode": "currentUser", "installerIcon": "icons/icon.ico" } }
+  }
+}

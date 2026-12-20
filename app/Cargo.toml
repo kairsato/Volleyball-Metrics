@@ -1,0 +1,32 @@
+[package]
+name = "vball-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["custom-protocol"]
+# Serve the built interface from inside the program, not from a dev server.
+custom-protocol = ["tauri/custom-protocol"]
+# Lets the interface test drive the window. Never in a build for people.
+testing = []
+
+[dependencies]
+vball-analyser.workspace = true
+vball-geometry.workspace = true
+vball-identity.workspace = true
+vball-media.workspace = true
+vball-core.workspace = true
+vball-events.workspace = true
+vball-stats.workspace = true
+vball-store.workspace = true
+vball-vision.workspace = true
+anyhow = "1.0.105"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+ts-rs = "12"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

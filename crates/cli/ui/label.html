@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Label the ball</title>
+<style>
+  :root { --bg:#14161a; --panel:#1d2026; --text:#e8e8e8; --dim:#9aa0a8; --guess:#ffd84d; --set:#38e1ff; --doubt:#ff8c42; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.4 system-ui, sans-serif;
+         height:100vh; display:flex; flex-direction:column; font-variant-numeric:tabular-nums; }
+  header, footer { display:flex; flex-wrap:wrap; gap:6px 18px; align-items:center; padding:8px 14px; background:var(--panel); }
+  header b { font-size:15px; }
+  #stage { flex:1; min-height:0; display:flex; align-items:center; justify-content:center; position:relative; }
+  canvas#view { max-width:100%; max-height:100%; cursor:crosshair; }
+  canvas#zoom { position:absolute; top:10px; right:10px; width:260px; height:260px; border:2px solid #555;
+                background:#000; pointer-events:none; }
+  #zoom.left { right:auto; left:10px; }
+  kbd { background:#333842; border-radius:4px; padding:1px 6px; font-size:12px; }
+  .dim { color:var(--dim); } .doubt { color:var(--doubt); font-weight:600; }
+  progress { width:180px; }
+  a { color:var(--set); }
+  #error { color:#ff6b6b; }
+</style>
+<header>
+  <b id="title">Loading…</b>
+  <span id="status"></span>
+  <span style="margin-left:auto"><progress id="bar" max="1" value="0"></progress> <span id="count"></span></span>
+  <a href="/court">Court screen</a>
+</header>
+<div id="stage">
+  <canvas id="view" aria-label="Video frame. Click the ball."></canvas>
+  <canvas id="zoom" width="260" height="260" aria-hidden="true"></canvas>
+</div>
+<footer class="dim">
+  <span><kbd>Space</kbd> accept yellow ring</span>
+  <span><kbd>click</kbd> place ball</span>
+  <span><kbd>X</kbd> no ball visible</span>
+  <span><kbd>U</kbd> can't tell</span>
+  <span><kbd>←</kbd><kbd>→</kbd> back / next</span>
+  <span><kbd>,</kbd><kbd>.</kbd> look at neighbouring video frames</span>
+  <span><kbd>P</kbd> play this run</span>
+  <span><kbd>N</kbd> next unlabelled</span>
+  <span><kbd>Del</kbd> clear</span>
+  <span id="error"></span>
+</footer>
+<script>
+"use strict";
+const view = document.getElementById("view"), zoom = document.getElementById("zoom");
+const g = view.getContext("2d"), zg = zoom.getContext("2d");
+const $ = id => document.getElementById(id);
+let clips = [], labels = {}, list = [], at = 0, peek = 0, mouse = null, playing = null, image = new Image();
+const cache = new Map();
+
+const src = (c, i) => `/frame/${c.id}/${i}`;
+function load(c, i) {
+  const key = src(c, i);
+  if (!cache.has(key)) {
+    const im = new Image();
+    im.src = key;
+    cache.set(key, im);
+    if (cache.size > 120) cache.delete(cache.keys().next().value);
+  }
+  return cache.get(key);
+}
+const current = () => list[at];
+const labelOf = e => (labels[e.clip.id] || {})[e.frame.i];
+const done = () => list.filter(labelOf).length;
+
+function show() {
+  const { clip, frame } = current();
+  const i = Math.min(clip.count - 1, Math.max(0, frame.i + peek));
+  image = load(clip, i);
+  if (image.complete && image.naturalWidth) draw(); else image.onload = draw;
+  for (let k = 1; k <= 4; k++) if (at + k < list.length) load(list[at + k].clip, list[at + k].frame.i);
+}
+
+function marker(ctx, x, y, r, colour, dashed) {
+  ctx.lineWidth = 4; ctx.strokeStyle = "#000"; ctx.setLineDash([]);
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke();
+  ctx.lineWidth = 2; ctx.strokeStyle = colour; ctx.setLineDash(dashed ? [6, 4] : []);
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+}
+
+function draw() {
+  if (!image.naturalWidth) return;
+  const e = current(), l = labelOf(e);
+  view.width = image.naturalWidth; view.height = image.naturalHeight;
+  g.drawImage(image, 0, 0);
+  let focus = e.frame.guess;
+  if (l && l.state === "ball") focus = [l.x, l.y];
+  if (peek === 0) {
+    if (l && l.state === "ball") marker(g, l.x * view.width, l.y * view.height, 16, "#38e1ff", false);
+    else if (!l && e.frame.guess) marker(g, e.frame.guess[0] * view.width, e.frame.guess[1] * view.height, 16, "#ffd84d", true);
+  }
+  drawZoom(mouse || focus);
+  $("title").textContent = `${e.clip.id} · hall ${e.clip.hall} · ${e.clip.view}`;
+  const state = !l ? (e.frame.guess ? "suggestion shown" : "no suggestion: click the ball, or press X")
+    : l.state === "ball" ? "ball set" : l.state === "no_ball" ? "no ball" : "can't tell";
+  $("status").innerHTML = `frame ${at + 1} of ${list.length} · ${state}`
+    + (e.frame.doubt ? ' · <span class="doubt">⚠ models disagree</span>' : "")
+    + (peek ? ` · <span class="doubt">viewing ${peek > 0 ? "+" : ""}${peek} video frames, press , or . to return</span>` : "");
+  $("bar").value = list.length ? done() / list.length : 0;
+  $("count").textContent = `${done()} of ${list.length} labelled`;
+}
+
+function drawZoom(p) {
+  zg.fillStyle = "#000"; zg.fillRect(0, 0, 260, 260);
+  if (!p) return;
+  const side = view.width / 24;
+  zg.imageSmoothingEnabled = false;
+  zg.drawImage(image, p[0] * view.width - side / 2, p[1] * view.height - side / 2, side, side, 0, 0, 260, 260);
+  zg.strokeStyle = "#fff8";
+  zg.beginPath(); zg.moveTo(130, 110); zg.lineTo(130, 122); zg.moveTo(130, 138); zg.lineTo(130, 150);
+  zg.moveTo(110, 130); zg.lineTo(122, 130); zg.moveTo(138, 130); zg.lineTo(150, 130); zg.stroke();
+  // Keep the magnifier off the part of the picture being looked at.
+  zoom.classList.toggle("left", p[0] > 0.6 && p[1] < 0.55);
+}
+
+async function save(truth, advance) {
+  const e = current();
+  const res = await fetch("/api/label", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ clip: e.clip.id, frame: e.frame.i, truth }) }).catch(() => null);
+  if (!res || !res.ok) { $("error").textContent = "Not saved. Is `vball label` still running?"; return; }
+  $("error").textContent = "";
+  const of = labels[e.clip.id] = labels[e.clip.id] || {};
+  if (truth) of[e.frame.i] = truth; else delete of[e.frame.i];
+  if (advance) go(at + 1); else draw();
+}
+
+function go(n) { peek = 0; mouse = null; at = Math.min(list.length - 1, Math.max(0, n)); show(); }
+function stop() { clearInterval(playing); playing = null; peek = 0; }
+function play() {
+  if (playing) { stop(); show(); return; }
+  const { clip } = current();
+  let i = 0;
+  for (let k = 0; k < clip.count; k++) load(clip, k);
+  playing = setInterval(() => {
+    const im = load(clip, i);
+    if (im.complete && im.naturalWidth) { view.width = im.naturalWidth; view.height = im.naturalHeight; g.drawImage(im, 0, 0); }
+    i = (i + 1) % clip.count;
+  }, 1000 / 20);
+}
+
+function point(ev) {
+  const r = view.getBoundingClientRect();
+  return [(ev.clientX - r.left) / r.width, (ev.clientY - r.top) / r.height];
+}
+view.addEventListener("mousemove", ev => { if (!playing) { mouse = point(ev); drawZoom(mouse); } });
+view.addEventListener("mouseleave", () => { mouse = null; if (!playing) draw(); });
+view.addEventListener("click", ev => {
+  if (playing) { stop(); show(); return; }
+  if (peek) { peek = 0; show(); return; }
+  const [x, y] = point(ev);
+  mouse = null;
+  save({ state: "ball", x, y }, true);
+});
+addEventListener("keydown", ev => {
+  if (!list.length || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const k = ev.key.toLowerCase();
+  if (playing && k !== "p") stop();
+  const e = current();
+  if (k === " ") { ev.preventDefault(); peek = 0; if (labelOf(e)) go(at + 1); else if (e.frame.guess) save({ state: "ball", x: e.frame.guess[0], y: e.frame.guess[1] }, true); }
+  else if (k === "x") { peek = 0; save({ state: "no_ball" }, true); }
+  else if (k === "u") { peek = 0; save({ state: "unsure" }, true); }
+  else if (k === "delete" || k === "backspace") { ev.preventDefault(); save(null, false); }
+  else if (k === "arrowright") go(at + 1);
+  else if (k === "arrowleft") go(at - 1);
+  else if (k === ",") { peek -= 1; show(); }
+  else if (k === ".") { peek += 1; show(); }
+  else if (k === "p") play();
+  else if (k === "n") { const next = list.findIndex((x, i) => i > at && !labelOf(x)); go(next >= 0 ? next : list.findIndex(x => !labelOf(x))); }
+});
+
+fetch("/api/clips").then(r => { if (!r.ok) throw new Error(); return r.json(); }).then(data => {
+  clips = data.clips; labels = data.labels;
+  list = clips.flatMap(clip => clip.frames.map(frame => ({ clip, frame })));
+  if (!list.length) { $("title").textContent = "No frames. Run `vball sample`, `vball frames`, then `vball run`."; return; }
+  const first = list.findIndex(e => !labelOf(e));
+  go(first < 0 ? 0 : first);
+}).catch(() => { $("title").textContent = "Could not load the clips."; });
+</script>
+</html>

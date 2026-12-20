@@ -1,0 +1,90 @@
+{
+  "_notes": [
+    "Times are milliseconds from the start of the video. An interval includes from_ms and excludes to_ms.",
+    "Places in the picture, and boxes, are fractions of its width and height from the top left (0 to 1), never pixels.",
+    "Court places are metres: the origin is near_left, x runs across to near_right (0 to 9), y runs along to the far end (0 to 18), z is up. They stay fixed when teams change ends.",
+    "Pose: one entry per joint in the order of skeleton (the 17 COCO joints if left out). A joint that wasn't found is null.",
+    "Only format, t_ms, from_ms, to_ms, action and id are required. Leave out anything you don't have. A confidence is 0 to 1; if it isn't known, leave it out, never 0.",
+    "People: one id is one human for the whole video. Someone who leaves the picture, is hidden, or is lost by your tracker and found again keeps their id. Before making a new id, match them to one you have by kit, shirt number, hair, height and build. A match has about 12 to 20 people playing; far more ids than that means one person has been split, so merge them. One id is never two people, and never appears twice at the same t_ms. If you can't tell who a row is, leave its id out rather than guess.",
+    "Teams: team is who a person plays for, not the end of the court they are seen at. Decide it once for each person, from their kit and team-mates. It does not change when teams change ends or a player crosses the centre line. No team has more than 6 on court at once. Check that each team's members are on the same side of the net in every rally.",
+    "Only list people who are playing. Leave out referees, coaches, the bench, onlookers and people on other courts.",
+    "tool: the AI model that did the analysis and its exact version first, then any detectors in brackets, such as \"ChatGPT Astra 6.3 (YOLO11s, RTMPose)\". Name the file after the model too: <video>.<model>.vball-external-2.json, such as 8.chatgpt-astra-6.3.vball-external-2.json. format stays exactly \"vball-external-2\"."
+  ],
+
+  "format": "vball-external-2",
+  "video": "string",
+  "tool": "AI model and version (detectors used)",
+  "picture": { "width": "int", "height": "int", "fps": "number" },
+
+  "court": {
+    "net_height_m": "number",
+    "points": {
+      "near_left": ["x", "y"],
+      "near_right": ["x", "y"],
+      "near3_left": ["x", "y"],
+      "near3_right": ["x", "y"],
+      "mid_left": ["x", "y"],
+      "mid_right": ["x", "y"],
+      "far3_left": ["x", "y"],
+      "far3_right": ["x", "y"],
+      "far_left": ["x", "y"],
+      "far_right": ["x", "y"],
+      "net_left": ["x", "y"],
+      "net_right": ["x", "y"],
+      "netb_left": ["x", "y"],
+      "netb_right": ["x", "y"],
+      "ant_left": ["x", "y"],
+      "ant_right": ["x", "y"]
+    },
+    "camera": { "rotation": ["rx", "ry", "rz"], "translation": ["tx", "ty", "tz"], "focal_px": "number" }
+  },
+
+  "skeleton": ["joint name, in order"],
+
+  "people": [
+    {
+      "id": "int",
+      "name": "string",
+      "team": "1 | 2",
+      "confidence": "0-1",
+      "source": "manual | model | estimated | imported"
+    }
+  ],
+
+  "players": [
+    {
+      "t_ms": "int",
+      "id": "int, from people",
+      "box": ["x1", "y1", "x2", "y2"],
+      "at_m": ["across", "along"],
+      "keypoints": [["x", "y", "confidence 0-1"]],
+      "keypoints_m": [["x", "y", "z", "confidence 0-1, optional"]]
+    }
+  ],
+
+  "ball": [
+    { "t_ms": "int", "x": "0-1", "y": "0-1", "pos_m": ["x", "y", "z"] }
+  ],
+
+  "rallies": [
+    {
+      "from_ms": "int",
+      "to_ms": "int",
+      "served": "1 | 2",
+      "won": "1 | 2",
+      "confidence": "0-1",
+      "source": "manual | model | estimated | imported",
+      "why": "ace | kill | block | serve_error | attack_error | ball_error | net_touch | fault (only if someone has said)"
+    }
+  ],
+
+  "actions": [
+    {
+      "t_ms": "int",
+      "action": "serve | receive | set | attack | block | dig",
+      "player": "int, from people",
+      "confidence": "0-1",
+      "source": "manual | model | estimated | imported"
+    }
+  ]
+}

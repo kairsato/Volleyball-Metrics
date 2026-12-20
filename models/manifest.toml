@@ -1,0 +1,146 @@
+# Model files are not committed. `vball models` checks them against this list.
+# `pack` is "open" only when weights and training data are cleared for any use.
+
+[[model]]
+name = "vballnet-v4c"
+kind = "vballnet-heatmap"
+role = "ball"
+file = "VballNetV4c_seq9_grayscale_20260908_213829.onnx"
+sha256 = "8eea11cc5c881fa008ec55b0f5732ab79f2e0e1833d7f586e680f3aaa98e4b8c"
+source = "https://github.com/asigatchov/fast-volleyball-tracking-inference"
+url = "https://raw.githubusercontent.com/asigatchov/fast-volleyball-tracking-inference/master/models/VballNetV4c_seq9_grayscale_20260908_213829.onnx"
+licence = "MIT"
+training_data = "Not described by the author"
+pack = "research"
+threshold = 0.5
+
+[[model]]
+name = "vballnet-gridv3"
+kind = "vballnet-grid"
+role = "ball"
+file = "VballNetGridV3_seq9_grayscale_20260908_225156.onnx"
+sha256 = "5a3a03a490700c215257f8219c8975b636a8b0b199d08ce8f8749b736c618743"
+source = "https://github.com/asigatchov/fast-volleyball-tracking-inference"
+url = "https://raw.githubusercontent.com/asigatchov/fast-volleyball-tracking-inference/master/models/VballNetGridV3_seq9_grayscale_20260908_225156.onnx"
+licence = "MIT"
+training_data = "Not described by the author"
+pack = "research"
+threshold = 0.5
+
+[[model]]
+name = "ravel-vb-013"
+kind = "ravel"
+role = "ball"
+file = "RAVEL-VB-013-9f.onnx"
+sha256 = "f67a693ba2defee7ff245aef738c7f958b0bcf8a51680be3f5494c7aa904e340"
+source = "https://github.com/asigatchov/fast-volleyball-tracking-inference"
+url = "https://raw.githubusercontent.com/asigatchov/fast-volleyball-tracking-inference/master/models/RAVEL-VB-013-9f.onnx"
+licence = "MIT as published; its configuration builds on an Ultralytics YOLO26 layout, so AGPL may apply"
+training_data = "Not described by the author"
+pack = "research"
+threshold = 0.35
+
+[[model]]
+name = "wasb"
+kind = "wasb"
+role = "ball"
+file = "wasb_volleyball.onnx"
+sha256 = "b29f7a665a2f26510849d7992b286972d8f77e20b19e67a7ba028f821c636b5a"
+source = "https://github.com/nttcom/WASB-SBDT, exported with training/export.py"
+licence = "MIT"
+training_data = "Volleyball dataset (broadcast video); no data licence stated"
+pack = "research"
+threshold = 0.5
+
+[[model]]
+name = "previous-yolo26x"
+kind = "yolo-ball"
+role = "ball"
+file = "previous_ball_yolo26x.onnx"
+sha256 = "64622e13265d2b62e731c28809a094f0e288c88e29320843de6b031d5b9a5568"
+source = "The earlier Volleyball-Metrics project, exported with training/export.py"
+licence = "AGPL-3.0 (Ultralytics)"
+training_data = "Roboflow sets (CC BY 4.0) and pseudo-labels from this project's own videos"
+pack = "research"
+threshold = 0.25
+input = [960, 544]
+
+[[model]]
+name = "yolo26l"
+kind = "yolo-person"
+role = "players"
+file = "yolo26l.onnx"
+sha256 = "efa907e2a472bba7fbaed3f0646b59ad3f0d29627721c53b3f4b59a060444a57"
+source = "https://github.com/ultralytics/ultralytics, exported with training/export.py"
+licence = "AGPL-3.0"
+training_data = "COCO"
+pack = "research"
+threshold = 0.25
+input = [1280, 736]
+
+[[model]]
+name = "rfdetr-large"
+kind = "rfdetr-person"
+role = "players"
+file = "rfdetr_large.onnx"
+sha256 = "29bb5fd0c94e76b2b0559d81d4991c00d5cc2f136ca0087b6b97de58a0ea83ae"
+source = "https://github.com/roboflow/rf-detr, exported with training/export.py"
+licence = "Apache-2.0"
+training_data = "COCO and Objects365 (as published by Roboflow; not verified)"
+pack = "research"
+threshold = 0.4
+input = [704, 704]
+
+[[model]]
+name = "rtmpose-l-halpe26"
+kind = "rtmpose"
+role = "pose"
+file = "rtmpose_l_halpe26_384x288.onnx"
+sha256 = "8c55b463b44072d68c890e495f670163ced979c4049ed2c599a7f0077670879c"
+source = "https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose, the ONNX file in the archive download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-l_simcc-body7_pt-body7-halpe26_700e-384x288-734182ce_20230605.zip"
+licence = "Apache-2.0"
+training_data = "COCO, AI Challenger, CrowdPose, MPII, sub-JHMDB, PoseTrack and Halpe, as published by OpenMMLab; some carry research-only terms"
+pack = "research"
+threshold = 0.35
+input = [288, 384]
+
+[[model]]
+name = "depth-anything-v2-small"
+kind = "depth-anything"
+role = "depth"
+file = "depth_anything_v2_small.onnx"
+sha256 = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
+source = "https://huggingface.co/onnx-community/depth-anything-v2-small (Depth Anything V2 Small, DINOv2 encoder)"
+url = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
+licence = "Apache-2.0"
+training_data = "Synthetic and unlabelled real pictures, as described by the authors"
+pack = "research"
+threshold = 0.0
+
+[[model]]
+name = "rtmw3d-x"
+kind = "rtmw3d"
+role = "pose3d"
+file = "rtmw3d_x_384x288.onnx"
+sha256 = "4a289c0e99d47eb595e99679d9d4a2d1def1b4241f9adcbafba44b9ff585ebcd"
+source = "https://github.com/open-mmlab/mmpose/tree/main/projects/rtmpose3d, the ONNX file rtmlib uses (huggingface.co/Soykaf/RTMW3D-x)"
+url = "https://huggingface.co/Soykaf/RTMW3D-x/resolve/main/onnx/rtmw3d-x_8xb64_cocktail14-384x288-b0a0eab7_20240626.onnx"
+licence = "Apache-2.0"
+training_data = "The cocktail14 collection of 2D and 3D pose sets; several carry research-only terms"
+pack = "research"
+threshold = 0.3
+input = [288, 384]
+
+[[model]]
+name = "upernet-convnext-tiny"
+kind = "upernet"
+role = "segment"
+file = "upernet_convnext_tiny_ade.onnx"
+sha256 = "fea729ab6c5d338bc79ad3d986b073e6faa12c97255eafd78a1f7145326e534e"
+source = "https://huggingface.co/JElvis/upernet-convnext-tiny-ade-onnx (openmmlab/upernet-convnext-tiny exported)"
+url = "https://huggingface.co/JElvis/upernet-convnext-tiny-ade-onnx/resolve/main/model.onnx"
+licence = "MIT"
+training_data = "ADE20K, which is for research use only"
+pack = "research"
+threshold = 0.0
+input = [512, 512]
