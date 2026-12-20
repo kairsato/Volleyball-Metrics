@@ -4,7 +4,7 @@
 
 ## Demo
 
-| Ball detection (external model) | Player detection and names |
+| Ball detection | Player detection and names |
 | :---: | :---: |
 | ![Ball detection](docs/assets/demo-ball.gif) | ![Player detection and names](docs/assets/demo-players.gif) |
 
@@ -19,105 +19,21 @@ team figures, keeps the video on your own computer and shows the footage behind 
 
 NOTE: This project had the use of generative AI.
 
-## Progress and updates
+## Overall Updates
 
-**Everything it reads from video is a guess, and some guesses are often wrong.** The ball is found
-less often than it should be (F1 0.83 against a target of 0.95), and most figures built on it inherit
-that. [RESULTS.md](RESULTS.md) says what has been measured and what has not. See also
-[PLAN.md](PLAN.md) and [DECISIONS.md](DECISIONS.md).
+So originally i went with approach to use existing labled footage and used that to train on but ran in significant bottlenecks when came to sheer accuracy of what i was trying to achieve. In that pursuit that didn't think too much about processing efficiency. I also didn't want to rely on cloud and want main option to be local.
+The recent release of "Astra 6.3" with it specically highlighed video analysis beyound any specific single dedicated model. So i designed everything around using rust using that model get accuracy numbers of directly. Generally I am not entirely sure that i would still recommend this to anyone but this does indeed significantly better than all my previous attempts. The reports and actual feedback it gives will probably need some changes and this is more quality of life changes around the place i intend to do but this is start.
 
 ## Objectives
 
 - Easy to use: drop a video on the window and it starts.
 - Useful figures for each match, each player and each team, with the footage behind them.
-- Little input from you, and every guess can be corrected.
-- Free to run: everything happens on your own graphics card, with no cloud.
+- Able to make correct if needed
+- Free to run: everything happens on your own graphics card, with no cloud. With optional to run on cloud (via prompts etc)
+- make the pipeline streamlined so local processing and cloud processing can be easily seperate and even combined to make superset of accuracy.
 
-## Architecture
+- Make the analysis resilent to noisy data like not have idea camera position, actual noise, other volleyballs, other games etc.
 
-| Part | Built with |
-| --- | --- |
-| App | Rust, [Tauri 2](https://tauri.app) |
-| Interface | React, TypeScript, Vite, three.js |
-| Models | ONNX Runtime with DirectML |
-| Video | FFmpeg |
-| Library | SQLite and Arrow files |
-
-### How it works
-
-In the diagrams, **yellow** boxes are AI models and **blue** ones are what gets saved.
-
-```mermaid
-flowchart TD
-    V[Video] --> A[Analyse]
-    A --> L[(Your computer)]:::saved
-    L --> S[Reports and replays]
-    S -. your corrections .-> L
-    classDef saved fill:#1f6feb,stroke:#0b3d91,color:#fff
-```
-
-### From video to figures
-
-```mermaid
-flowchart TD
-    V[Video] --> B["Find the ball<br/><b>VballNet v4c, VballNet grid,<br/>RAVEL, WASB</b>"]:::model
-    V --> P["Find the players<br/><b>RF-DETR</b>"]:::model
-    V --> C["Find the court<br/><b>RF-DETR</b> hides people,<br/>then lines are matched"]:::model
-    B --> T[(Ball and player tracks<br/>tracks/)]:::saved
-    P --> T
-    T --> I["Work out who is who<br/><b>small layer learned from each video</b>"]:::model
-    I --> ID[(Who is who: identity/<br/>Names and teams: library.db)]:::saved
-    T --> R["Find rallies and score<br/><b>rally classifier</b>"]:::model
-    C --> R
-    R --> F[Figures and report]
-    ID --> F
-    R --> Q["Technique<br/><b>RTMPose</b>"]:::model
-    Q --> F
-    classDef model fill:#ffd84d,stroke:#b58900,color:#111
-    classDef saved fill:#1f6feb,stroke:#0b3d91,color:#fff
-```
-
-### Reconstruction mode
-
-```mermaid
-flowchart TD
-    V[Video] --> H["Build the hall<br/><b>Depth Anything, UperNet</b>"]:::model
-    V --> M["Read 3D bodies<br/><b>RTMW3D</b>"]:::model
-    M --> K[Clean up movement<br/>and fill in hidden players]
-    T[(Ball and touches)]:::saved --> FL[Fit the ball's flight]
-    H --> W[(reconstruction/)]:::saved
-    K --> W
-    W --> R[3D replay]
-    FL --> R
-    classDef model fill:#ffd84d,stroke:#b58900,color:#111
-    classDef saved fill:#1f6feb,stroke:#0b3d91,color:#fff
-```
-
-## Using external models
-
-You don't have to rely on the built-in models. Another tool or AI model can analyse the same video,
-and its findings can be imported as a JSON file (`vball-external-2`).
-
-```mermaid
-flowchart TD
-    V[Video] --> X["<b>External model</b>"]:::model
-    X -->|Import JSON| E[(external/)]:::saved
-    A[(Built-in analysis)]:::saved --> P{Pick a version}
-    E --> P
-    P --> R[Reports and replays]
-    classDef model fill:#ffd84d,stroke:#b58900,color:#111
-    classDef saved fill:#1f6feb,stroke:#0b3d91,color:#fff
-```
-
-1. Open a match's *Report* and press *JSON structure* to get the format. Give it, with your video, to
-   the model or tool you want to use.
-2. Press *Import JSON…* and choose the file it made.
-3. Pick it under *Version*. You can use it for the whole match, or choose step by step (court,
-   people, ball, rallies, actions), for example the court from one and the ball from another.
-   *All* puts every version together, taking the surest record where they differ.
-
-*Export JSON…* writes what the app found in the same format. The app itself sends nothing anywhere;
-if you give your video to an online model, it leaves your computer under that service's terms.
 
 ## Frontend
 
@@ -137,63 +53,7 @@ if you give your video to an online model, it leaves your computer under that se
 
 ![Court map and 3D ball path over the video](docs/assets/overlay-map-3d.gif)
 
-<details>
-<summary><b>A two-minute tour</b></summary>
 
-1. **Add a match.** Drop a video on the window. Analysis starts by itself. Hover over a preview
-   to watch highlights, move along its bottom edge to skim the recording, or click to open it.
-2. **Check the court if needed.** Detection starts in the background. *Court · Auto* means the
-   app is using the result. *Review court* means the fit needs a check. Open either to override it.
-   Choose *Near half* or *Far half* and drag the corners or net. The opposite half follows in
-   perspective. *All points* lets you adjust individual landmarks. *Reset edits* restores the
-   starting court. *Confirm court* applies the new one. If detection fails, use *Mark the court*
-   and click both corners of one end, both ends of the centre line and one net top. Scroll to
-   reach corners outside the frame. The initial net height is 2.43 m. Adjust it for your match.
-3. **Settle the score.** The *Rallies* panel lists every rally. Press *Check doubtful rallies* and
-   answer with `1` or `2` for who won, `X` for not a rally. The score follows.
-4. **Name the players** (optional). *Teams & names* asks which teams played and who is who. For a
-   team you have named before it fills in guesses from height and what each person did; accept them
-   with one press. If you name just one team, the preview shows whether it won or lost once
-   either side wins three sets. For shorter matches or incomplete recordings, choose *Set result*
-   on the preview. Use *…* to change it or select *Auto* to follow the score again.
-5. **Read the report.** *Report* opens on the story of the match and six figures, with a tab each
-   for attack, receive, set, serve and defence, and players. Each has its graphs and what to
-   practise. Click any number or mark to watch what it was counted from. Print it, save it as PDF,
-   or export the touches as CSV, Parquet or DataVolley.
-6. **Work on technique.** *Technique* on a match, or the tab of that name on a player's page, goes
-   through receives, sets, attacks and digs picture by picture, with the player's joints drawn on.
-   It says what to work on, shows where a joint should have been, and puts a touch to fix beside a
-   good one. It is read from one camera: angles are rough, fingers and wrists aren't seen, and no
-   verdict has been checked against a coach's.
-7. **Keep and share moments.** `K` keeps the rally on screen; add a comment or draw on it. Save a
-   playlist as a video, wide or 9:16, with names and score on it. To set two moments side by side,
-   press `C` on one and again on the other.
-8. **Across matches.** *Players* lists everyone you have named; each has a page with their skills
-   scored out of 100 on a radar chart (a hollow point is from only one or two touches), pros and
-   cons against their team, what to practise, their share of the team's work, attack, receive,
-   set, serve and defence breakdowns, and each match.
-   Open a team for what to work on, where its points went, a suggested serving order (choose who is
-   playing and who sets), its figures over a season, its record against each opponent, trends, two
-   players side by side, and a one-page game plan against it. With only a match or two, treat the
-   order, the scores and the player strengths as things to try.
-
-</details>
-
-<details>
-<summary><b>Smoothing and corrections</b></summary>
-
-**Smoother movement.** Under *Version*, tick *Smoothing* to have players glide between the moments
-they were seen, and *Predicting* to show those out of sight where they probably are, faded. Both
-change only what is drawn.
-
-**Fix what was found.** *Keyframes* on a match lets you put the ball, or a player's box, where it
-belongs. Pause, click where the ball is (or drag a player's box), go to a later picture and do it
-again: every picture between is filled in, for gaps of up to 10 seconds. Tick *Curved* on the top
-of an arc. It does not find rallies or touches again.
-
-Press `?` in the app for every key, and `Ctrl K` to find a match, a player, a team or a command.
-
-</details>
 
 ## Reconstruction mode
 
@@ -247,51 +107,172 @@ training/     weight conversion and checks of the Rust ports
 `cargo test` runs the checks (build `ui` first). `npm run check-app` in `ui` drives the real app
 window.
 
-## Detection and analysis
+## Architecture
 
+| Part | Built with |
+| --- | --- |
+| App | Rust, [Tauri 2](https://tauri.app) |
+| Interface | React, TypeScript, Vite, three.js |
+| Models | ONNX Runtime with DirectML |
+| Video | FFmpeg |
+| Library | SQLite and Arrow files |
+
+### How it works
+
+```mermaid
+flowchart LR
+    V[Match video] --> A[Analyser<br/>separate program]
+    A --> L[(Library on your computer<br/>SQLite and Arrow files)]
+    L --> APP[App<br/>Rust and Tauri]
+    APP --> UI[Interface<br/>React and three.js]
+    UI -->|your corrections| APP
+    APP --> OUT[Reports, clips,<br/>CSV, Parquet, DataVolley]
+```
+
+### From video to figures
+
+```mermaid
+flowchart TD
+    V[Video] --> D[Decode with FFmpeg]
+    D --> B[Ball models<br/>a position counts when two agree]
+    D --> P[Player detector<br/>RF-DETR]
+    D --> C[Court search<br/>you can correct it]
+    B --> T[(Saved tracks)]
+    P --> T
+    T --> I[Who is who and teams]
+    T --> R[Rallies, touches, actions, score]
+    C --> R
+    I --> R
+    R --> S[Player and team figures]
+    S --> F[Report, with the footage<br/>behind each number]
+    R --> Q[Technique<br/>RTMPose on whoever played the ball]
+    Q --> F
+```
+
+### Reconstruction mode
+
+```mermaid
+flowchart TD
+    V[Video and marked court] --> H[Hall, once per video<br/>Depth Anything and UperNet]
+    V --> M[3D bodies, once per rally<br/>RTMW3D]
+    M --> J[Joint limits and smoothing]
+    J --> K[Fill in hidden players]
+    T[(Ball sightings and touches)] --> FL[Fit each ball flight]
+    H --> W[3D viewer]
+    K --> W
+    FL --> W
+```
+
+## Using external models
+
+You don't have to rely on the built-in models. And currently there are no lines of code that call api of models. The analysis itself can be done via enter the video and tell it to conform to json structure which the app can import and use directly for analysis allow of interoperability of models.
+
+Recommend using "Astra 6.3 on Extra High"
+
+```mermaid
+flowchart LR
+    V[Your video] --> X[External model<br/>or tool]
+    X --> J[vball-external-2 JSON]
+    J -->|Import JSON| VS{Version picker}
+    A[Built-in analysis] --> VS
+    VS --> O[Match, players and figures]
+    O -->|Export JSON| E[Your findings as JSON]
+```
 <details>
-<summary><b>Ball detection</b></summary>
+<summary><b>Pipeline JSON structure</b></summary>
+{
+  "_notes": [
+    "Times are milliseconds from the start of the video. An interval includes from_ms and excludes to_ms.",
+    "Places in the picture, and boxes, are fractions of its width and height from the top left (0 to 1), never pixels.",
+    "Court places are metres: the origin is near_left, x runs across to near_right (0 to 9), y runs along to the far end (0 to 18), z is up. They stay fixed when teams change ends.",
+    "Pose: one entry per joint in the order of skeleton (the 17 COCO joints if left out). A joint that wasn't found is null.",
+    "Only format, t_ms, from_ms, to_ms, action and id are required. Leave out anything you don't have. A confidence is 0 to 1; if it isn't known, leave it out, never 0.",
+    "People: one id is one human for the whole video. Someone who leaves the picture, is hidden, or is lost by your tracker and found again keeps their id. Before making a new id, match them to one you have by kit, shirt number, hair, height and build. A match has about 12 to 20 people playing; far more ids than that means one person has been split, so merge them. One id is never two people, and never appears twice at the same t_ms. If you can't tell who a row is, leave its id out rather than guess.",
+    "Teams: team is who a person plays for, not the end of the court they are seen at. Decide it once for each person, from their kit and team-mates. It does not change when teams change ends or a player crosses the centre line. No team has more than 6 on court at once. Check that each team's members are on the same side of the net in every rally.",
+    "Only list people who are playing. Leave out referees, coaches, the bench, onlookers and people on other courts.",
+    "tool: the AI model that did the analysis and its exact version first, then any detectors in brackets, such as \"ChatGPT Astra 6.3 (YOLO11s, RTMPose)\". Name the file after the model too: .vball-external-2.json, such as 8.chatgpt-astra-6.3.vball-external-2.json. format stays exactly \"vball-external-2\"."
+  ],
 
-Several models run together, and a position counts when two agree: F1 0.826 with the author's
-earlier detector, 0.769 without it, on 1,055 hand-checked frames. A second ball from another court
-looks the same to all of them.
+  "format": "vball-external-2",
+  "video": "string",
+  "tool": "AI model and version (detectors used)",
+  "picture": { "width": "int", "height": "int", "fps": "number" },
+
+  "court": {
+    "net_height_m": "number",
+    "points": {
+      "near_left": ["x", "y"],
+      "near_right": ["x", "y"],
+      "near3_left": ["x", "y"],
+      "near3_right": ["x", "y"],
+      "mid_left": ["x", "y"],
+      "mid_right": ["x", "y"],
+      "far3_left": ["x", "y"],
+      "far3_right": ["x", "y"],
+      "far_left": ["x", "y"],
+      "far_right": ["x", "y"],
+      "net_left": ["x", "y"],
+      "net_right": ["x", "y"],
+      "netb_left": ["x", "y"],
+      "netb_right": ["x", "y"],
+      "ant_left": ["x", "y"],
+      "ant_right": ["x", "y"]
+    },
+    "camera": { "rotation": ["rx", "ry", "rz"], "translation": ["tx", "ty", "tz"], "focal_px": "number" }
+  },
+
+  "skeleton": ["joint name, in order"],
+
+  "people": [
+    {
+      "id": "int",
+      "name": "string",
+      "team": "1 | 2",
+      "confidence": "0-1",
+      "source": "manual | model | estimated | imported"
+    }
+  ],
+
+  "players": [
+    {
+      "t_ms": "int",
+      "id": "int, from people",
+      "box": ["x1", "y1", "x2", "y2"],
+      "at_m": ["across", "along"],
+      "keypoints": [["x", "y", "confidence 0-1"]],
+      "keypoints_m": [["x", "y", "z", "confidence 0-1, optional"]]
+    }
+  ],
+
+  "ball": [
+    { "t_ms": "int", "x": "0-1", "y": "0-1", "pos_m": ["x", "y", "z"] }
+  ],
+
+  "rallies": [
+    {
+      "from_ms": "int",
+      "to_ms": "int",
+      "served": "1 | 2",
+      "won": "1 | 2",
+      "confidence": "0-1",
+      "source": "manual | model | estimated | imported",
+      "why": "ace | kill | block | serve_error | attack_error | ball_error | net_touch | fault (only if someone has said)"
+    }
+  ],
+
+  "actions": [
+    {
+      "t_ms": "int",
+      "action": "serve | receive | set | attack | block | dig",
+      "player": "int, from people",
+      "confidence": "0-1",
+      "source": "manual | model | estimated | imported"
+    }
+  ]
+}
 
 </details>
 
-<details>
-<summary><b>Players and who is who</b></summary>
-
-RF-DETR finds people. No downloaded model tells them apart: a layer is learned afresh from each
-video's colours, positions and movements. The player detector's accuracy is not measured.
-
-</details>
-
-<details>
-<summary><b>Court</b></summary>
-
-The app looks for the court by itself and asks you to check it when the fit is doubtful. You can
-drag its corners or mark it by hand. See RESULTS.md for how it does on dim, tilted and blocked pictures.
-
-</details>
-
-<details>
-<summary><b>Rallies, touches and score</b></summary>
-
-A small classifier trained on hand-marked matches finds rallies; it is weak on side views. No
-accuracy figure exists for finding touches or naming the action. Check doubtful rallies to settle the
-score.
-
-</details>
-
-<details>
-<summary><b>Technique</b></summary>
-
-RTMPose reads the joints of whoever played the ball. From one camera angles are rough, and no
-verdict has been checked against a coach's.
-
-</details>
-
-Model licences and figures are in [docs/models.md](docs/models.md).
 
 ## Getting started
 
@@ -311,10 +292,7 @@ only been measured on an RTX 5090. The model tools in milestone 0 use CUDA unles
    training\.venv\Scripts\python -m pip install -r training\requirements.txt
    ```
 
-3. Get the models. Some download as they are; the rest are converted. The app keeps them in
-   `%LOCALAPPDATA%\org.vball.analytics\models`, beside the library. Make that folder and copy
-   `models/manifest.toml` into it first, or they are written to the repository's `models` folder.
-   *Settings* shows which have been downloaded and can check the files.
+3. Get the models. Some download as they are; the rest are converted:
 
    ```powershell
    cargo run --release -p vball-cli -- models
