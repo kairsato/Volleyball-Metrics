@@ -9,7 +9,7 @@ export type Building = {
  */
 building: boolean, 
 /**
- * "hall", "bodies", or empty while it starts or waits.
+ * "hall", "bodies", "setter", "hitter", "receiver", or empty while it starts or waits.
  */
 stage: string, done: number, total: number, failed: string | null, 
 /**

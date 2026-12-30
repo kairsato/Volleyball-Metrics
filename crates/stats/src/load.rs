@@ -36,7 +36,7 @@ const STEP_MS: i64 = 500;
 /// The jumps in one player's boxes, in time order: when, and how high. A jump
 /// lifts the feet and the head together and puts them back within a second.
 /// Walking away from the camera lifts them too, but they stay up.
-fn jumps(boxes: &[&Player]) -> Vec<(i64, f32)> {
+pub fn jumps(boxes: &[&Player]) -> Vec<(i64, f32)> {
     let mut out: Vec<(i64, f32)> = Vec::new();
     for (i, peak) in boxes.iter().enumerate() {
         let [_, top, _, bottom] = peak.bbox;
@@ -154,6 +154,27 @@ pub fn loads(
             (k, lines)
         })
         .collect()
+}
+
+/// One player's movement through a match in several videos, with a set that goes on
+/// from one to the next made one again.
+pub fn by_set(lines: Vec<Load>) -> Vec<Load> {
+    let mut out: Vec<Load> = Vec::new();
+    for line in lines {
+        let Some(had) = out.iter_mut().find(|l| l.set == line.set) else {
+            out.push(line);
+            continue;
+        };
+        had.jump_m = match (had.jump_m, line.jump_m) {
+            (Some(a), Some(b)) => Some((a * had.jumps as f32 + b * line.jumps as f32) / (had.jumps + line.jumps).max(1) as f32),
+            (a, b) => a.or(b),
+        };
+        had.jumps += line.jumps;
+        had.distance_m += line.distance_m;
+        had.top_speed_mps = had.top_speed_mps.max(line.top_speed_mps);
+        had.clips.extend(line.clips);
+    }
+    out
 }
 
 /// Where one player stood as the other team attacked.

@@ -22,8 +22,7 @@ impl Root {
 
     /// The app's model folder if there is one, otherwise the repository's.
     pub fn models(&self) -> PathBuf {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|d| PathBuf::from(d).join("org.vball.analytics").join("models"))
+        vball_vision::manifest::models_folder()
             .filter(|d| d.join("manifest.toml").is_file())
             .unwrap_or_else(|| self.join("models"))
     }

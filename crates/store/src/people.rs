@@ -65,9 +65,9 @@ impl Library {
                 bytes.extend(person.to_le_bytes());
                 bytes.push(sure);
             }
-            std::fs::write(part.join(format!("{n:05}.who")), bytes)?;
+            crate::write_through(&part.join(format!("{n:05}.who")), &bytes)?;
         }
-        std::fs::write(part.join("people.json"), summary)?;
+        crate::write_through(&part.join("people.json"), summary.as_bytes())?;
         if dir.exists() {
             std::fs::remove_dir_all(&dir)?;
         }
@@ -79,7 +79,7 @@ impl Library {
     pub fn identity(&self, id: i64) -> Result<Option<String>> {
         let file = self.identity_dir(id).join("people.json");
         match std::fs::read_to_string(file) {
-            Ok(text) => Ok(Some(text)),
+            Ok(text) => Ok((!crate::blank(&text)).then_some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
         }

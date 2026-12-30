@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use tauri::{Manager, State as Shared};
 use ts_rs::TS;
 use vball_analyser::events;
+use vball_analyser::group;
 use vball_analyser::identify::{active_summary, identify};
 use vball_analyser::versions;
 use vball_core::court;
@@ -42,7 +43,7 @@ pub fn people(handle: tauri::AppHandle, id: i64) -> Reply<People> {
         .court(id)
         .map_err(say)?
         .and_then(|text| serde_json::from_str::<CourtEntry>(&text).ok());
-    let imported = versions::choices(&library, id).map_err(say)?["court"] != versions::ANALYSED
+    let imported = !versions::is_own(&library, id, "court").map_err(say)?
         && versions::active(&library, id)
             .map_err(say)?
             .is_some_and(|x| x.court.as_ref().is_some_and(|c| c.camera.is_some()));
@@ -51,10 +52,17 @@ pub fn people(handle: tauri::AppHandle, id: i64) -> Reply<People> {
             .as_ref()
             .is_some_and(|e| e.placed_by.starts_with("automatic search"));
     let court = imported || entry.as_ref().is_some_and(|e| e.confirmed);
+    let mut people = active_summary(&library, id)
+        .map_err(say)?
+        .map_or_else(Vec::new, |s| s.people);
+    // On screen a team keeps its number through all the videos of a match.
+    if group::turned(&library, id).map_err(say)? {
+        for p in &mut people {
+            p.team = group::other(p.team);
+        }
+    }
     Ok(People {
-        people: active_summary(&library, id)
-            .map_err(say)?
-            .map_or_else(Vec::new, |s| s.people),
+        people,
         court,
         finding: finding && !imported,
         automatic,
@@ -82,6 +90,8 @@ pub fn say_about(
 ) -> Reply<()> {
     let mut library = own_library(&app)?;
     let person = versions::own_numbers(&library, id, &[person]).map_err(say)?[0];
+    let turned = group::turned(&library, id).map_err(say)?;
+    let team = team.map(|t| if turned { group::other(t) } else { t });
     if versions::say_about(&mut library, id, person, name.as_deref(), playing, team).map_err(say)? {
         // Teams and names have changed, so the match is put together again.
         events::work_out(&library, id).map_err(say)?;
@@ -128,6 +138,18 @@ pub struct Searches {
     finished: HashMap<i64, Reply<Vec<Value>>>,
 }
 
+impl Searches {
+    /// Whether a court is being looked for, or waits to be.
+    pub fn busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Forgets the courts found, as when the library is replaced.
+    pub fn clear(&mut self) {
+        self.finished.clear();
+    }
+}
+
 fn needs_court(library: &Library, id: i64) -> bool {
     let unplaced = match library.court(id) {
         Ok(None) => true,
@@ -136,7 +158,7 @@ fn needs_court(library: &Library, id: i64) -> bool {
             .is_ok_and(|e| !e.confirmed && e.placed_by == "automatic search, so check it"),
         Err(_) => false,
     };
-    unplaced && versions::choices(library, id).is_ok_and(|s| s["court"] == versions::ANALYSED)
+    unplaced && versions::is_own(library, id, "court").unwrap_or(false)
 }
 
 /// Serialise the expensive searches, even on a whole folder import. Opening
@@ -281,7 +303,7 @@ pub fn court_save(handle: tauri::AppHandle, id: i64, input: CourtInput) -> Reply
         if !entry.confirmed
             && (input.confirmed
                 || had.as_ref().is_some_and(|h| h.confirmed)
-                || versions::choices(&library, id).map_err(say)?["court"] != versions::ANALYSED)
+                || !versions::is_own(&library, id, "court").map_err(say)?)
         {
             return Ok(shown);
         }

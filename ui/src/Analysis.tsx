@@ -1,6 +1,6 @@
 /**
  * The analysis of each kind of touch, for one player or one team, and the
- * advice drawn from it. Used by the player screens and the report.
+ * advice drawn from it. Used by the player screens and Metrics.
  */
 import type { Action } from "./bindings/Action";
 import type { Clip } from "./bindings/Clip";
@@ -16,6 +16,7 @@ import { CourtMap, DefenceMap, Graph, type Names, PassBars, pct, type Play, Sett
 import { Icon } from "./icons";
 import { drawnScore, many, metric, ratingOf, signed, SKILLS, skillOf, type Subject, touchesOf, wordFor } from "./skills";
 import { Bars, type BarRow, CourtSpots, Donut, every, Legend, PASSES, PassStack, Radar, type Series, type Slice, Stat } from "./viz";
+import { said } from "./units";
 
 export type Scope = {
   /** What the graphs are titled after. */
@@ -28,19 +29,6 @@ export type Scope = {
   spots: PlayedAt[];
   stands: Stand[];
 };
-
-export function teamScope(report: Report, team: TeamReport, name: string): Scope {
-  return {
-    name,
-    subject: team,
-    team: team.team,
-    attacks: team.attacks,
-    serves: team.serves,
-    sets: team.setting,
-    spots: team.spots,
-    stands: report.defence.filter((s) => s.team === team.team),
-  };
-}
 
 export function playerScope(report: Report, player: PlayerReport): Scope {
   const team = report.teams.find((t) => t.team === player.team);
@@ -80,10 +68,10 @@ export function TipList({ tips, play, limit }: { tips: Tip[]; play: Play; limit?
             <span className="chip" title={STRENGTH[t.strength][1]}>{STRENGTH[t.strength][0]}</span>
           </div>
           <h3 className="heading">{t.title}</h3>
-          <p className="text-sm">{t.why}</p>
+          <p className="text-sm">{said(t.why)}</p>
           <p className="text-sm text-dim">
             <span className="font-semibold text-text">Practise: </span>
-            {t.drill}
+            {said(t.drill)}
           </p>
           {t.clips.length > 0 && (
             <button className="button no-print mt-auto self-start" onClick={() => play(t.title, t.clips)}>
@@ -304,6 +292,9 @@ export function ActionMix({ subject, name, play }: { subject: Subject; name: str
     const d = subject.doing.find((x) => x.action === s.action);
     return { label: s.many, value: d?.touches.count ?? 0, colour: s.colour, clips: d?.touches.clips };
   });
+  // Not a skill with a score, but a touch all the same: without them the parts don't add up to the touches said elsewhere.
+  const free = subject.doing.find((x) => x.action === "free_ball")?.touches;
+  if (free?.count) slices.push({ label: "Free balls", value: free.count, colour: "var(--dim)", clips: free.clips });
   const total = slices.reduce((n, s) => n + s.value, 0);
   return <Donut slices={slices} centre={{ value: total, label: wordFor(total, "touch", "touches") }} label={`${name}: what they did`} onPick={(s) => play(`${name}: ${s.label.toLowerCase()}`, s.clips!)} />;
 }

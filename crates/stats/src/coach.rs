@@ -175,7 +175,7 @@ fn services(record: &Record) -> Vec<Service> {
             open &= r.served == 0;
             continue;
         }
-        let set = (r.video, r.set);
+        let set = (r.game, r.set);
         if !open || out.last().is_none_or(|s| s.set != set) {
             out.push(Service {
                 set,
@@ -296,7 +296,7 @@ fn by_server(record: &Record, services: &[Service], order: Option<&[u32]>) -> Ve
         if r.served == US || r.served == 0 {
             continue;
         }
-        let set = (r.video, r.set);
+        let set = (r.game, r.set);
         // The stretch of serving before this rally, or the one still to come.
         let before = services
             .iter()

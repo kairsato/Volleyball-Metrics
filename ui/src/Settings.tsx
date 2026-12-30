@@ -1,12 +1,17 @@
-/** Where the library and models are, the theme, and backups. */
+/** Where the library is, the theme, units and formats, backups, and the models in it. */
 import { open as choose } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "./api";
 import type { Status } from "./bindings/Status";
 import { Models } from "./Models";
 import { applyTheme, readTheme, THEMES } from "./Shell";
+import { dateLike, DATES, type Formats, LENGTHS, setFormats, SPEEDS, timeLike, TIMES, useFormats } from "./units";
+
+/** The day and time the choices of format are shown with. */
+const SAMPLE = new Date(2026, 0, 31, 18, 30);
 
 export function Settings({ onChange }: { onChange: () => Promise<void> }) {
+  const formats = useFormats();
   const [status, setStatus] = useState<Status | null>(null);
   const [said, setSaid] = useState<string | null>(null);
   /** The backup waiting for a yes before it replaces the library. */
@@ -22,11 +27,11 @@ export function Settings({ onChange }: { onChange: () => Promise<void> }) {
     const from = await choose({ directory: true, title: "The backup folder to restore" });
     if (typeof from === "string") setRestoring(from);
   };
-  const changeFolder = async (kind: "models" | "nvidia", clear = false) => {
+  const chooseNvidia = async (clear = false) => {
     const got = clear ? null : await choose({ directory: true });
     if (!clear && typeof got !== "string") return;
     try {
-      await api.setFolder(kind, got);
+      await api.setNvidia(got);
       setSaid(null);
     } catch (e) {
       setSaid(String(e));
@@ -74,6 +79,23 @@ export function Settings({ onChange }: { onChange: () => Promise<void> }) {
               </select>
             </label>
           </section>
+          <section className="card flex flex-col gap-3" aria-label="Units and formats">
+            <h2 className="heading">Units and formats</h2>
+            {([
+              ["Measurements", "lengths", LENGTHS],
+              ["Speeds", "speeds", SPEEDS],
+              ["Dates", "dates", DATES.map((d) => [d, `${d === "auto" ? "Automatic, " : ""}${dateLike(d, SAMPLE)}`])],
+              ["Times", "times", TIMES.map((t) => [t, `${{ auto: "Automatic, ", 24: "24-hour, ", 12: "12-hour, " }[t]}${timeLike(t, SAMPLE)}`])],
+            ] as [string, keyof Formats, readonly (readonly [string, string])[]][]).map(([name, key, choices]) => (
+              <label key={key} className="flex flex-wrap items-center gap-3 text-sm">
+                <span className="w-28 text-dim">{name}</span>
+                <select className="button" value={formats[key]} onChange={(e) => setFormats({ [key]: e.target.value })}>
+                  {choices.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+                </select>
+              </label>
+            ))}
+            <p className="text-sm text-dim">Used everywhere in the app. Files you export stay in metres.</p>
+          </section>
           <section className="card flex flex-col gap-3 text-sm" aria-label="Library">
             <h2 className="heading">Library</h2>
             <p className="break-all text-dim">{status.library}</p>
@@ -81,13 +103,10 @@ export function Settings({ onChange }: { onChange: () => Promise<void> }) {
               <button className="button" onClick={() => void backUp()}>Back up…</button>
               <button className="button" onClick={() => void pickBackup()}>Restore…</button>
             </div>
-            <p className="text-dim">Everything stays on this computer. No account, no usage tracking, and no cloud check: none is built.</p>
+            <p className="text-dim">Everything stays on this computer. There is no account and no usage tracking.</p>
           </section>
           <section className="card grid grid-cols-[7rem_1fr_auto] items-center gap-x-3 gap-y-2 text-sm" aria-label="Analysis">
             <h2 className="heading col-span-3">Analysis</h2>
-            <span className="text-dim">Models</span>
-            <span className="break-all">{status.models}</span>
-            <button className="button" onClick={() => void changeFolder("models")}>Change</button>
             <span className="text-dim">Models run on</span>
             <span className="break-all">
               {status.nvidia
@@ -97,12 +116,12 @@ export function Settings({ onChange }: { onChange: () => Promise<void> }) {
                   : "The processor"}
             </span>
             {status.nvidia ? (
-              <button className="button" onClick={() => void changeFolder("nvidia", true)}>Stop using CUDA</button>
+              <button className="button" onClick={() => void chooseNvidia(true)}>Stop using CUDA</button>
             ) : (
-              <button className="button" onClick={() => void changeFolder("nvidia")}>Use CUDA…</button>
+              <button className="button" onClick={() => void chooseNvidia()}>Use CUDA…</button>
             )}
           </section>
-          <Models folder={status.models} />
+          <Models folder={status.models} library={status.library} />
         </>
       )}
     </main>

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use ts_rs::TS;
 use vball_analyser::events;
+use vball_analyser::group;
 use vball_analyser::reconstruct::bodies::{self, Bodies};
 use vball_analyser::reconstruct::hall::{self, Hall};
 use vball_analyser::reconstruct::{self, ball};
@@ -24,12 +25,25 @@ use vball_store::Library;
 use crate::people::own_library;
 use crate::{App, Folders, Reply, jobs, lock, say};
 
-/// What a rally's reconstruction is made for.
+/// What a rally's reconstruction is made for, or a setter read closely for
+/// the setter studio.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Job {
     id: i64,
     from_ms: i64,
     to_ms: i64,
+    /// The setter of the set at `from_ms`, read closely, rather than a rally.
+    close: Option<u16>,
+}
+
+impl Job {
+    pub(crate) fn rally(id: i64, from_ms: i64, to_ms: i64) -> Job {
+        Job { id, from_ms, to_ms, close: None }
+    }
+
+    pub(crate) fn setter(id: i64, t_ms: i64, person: u16) -> Job {
+        Job { id, from_ms: t_ms, to_ms: t_ms, close: Some(person) }
+    }
 }
 
 /// Makes one rally's reconstruction at a time.
@@ -37,6 +51,8 @@ pub struct Job {
 pub struct Builder {
     /// The one asked for last, next to be made.
     waiting: Option<Job>,
+    /// The one likely to be asked for next, made while there is nothing else to.
+    ahead: Option<Job>,
     running: Option<Running>,
     /// Those that couldn't be made, and why; not tried again until asked.
     failed: BTreeMap<Job, String>,
@@ -65,11 +81,20 @@ impl Running {
 }
 
 impl Builder {
-    fn want(&mut self, job: Job) {
+    pub(crate) fn want(&mut self, job: Job) {
+        self.ahead = self.ahead.filter(|&j| j != job);
         if self.running.as_ref().is_some_and(|r| r.job == job) {
             self.waiting = None;
         } else if !self.failed.contains_key(&job) {
             self.waiting = Some(job);
+        }
+    }
+
+    /// Has `job` made once there is nothing else to make, unless that was tried.
+    fn prepare(&mut self, job: Job) {
+        let running = self.running.as_ref().is_some_and(|r| r.job == job);
+        if !running && !self.failed.contains_key(&job) && !self.made.contains(&job) {
+            self.ahead = Some(job);
         }
     }
 
@@ -81,8 +106,44 @@ impl Builder {
             running.stop();
         }
         self.waiting = self.waiting.filter(|j| j.id != id);
+        self.ahead = self.ahead.filter(|j| j.id != id);
         self.failed.retain(|job, _| job.id != id);
         self.made.retain(|job| job.id != id);
+    }
+
+    /// Stops making anything, and forgets what was made, as when the library is replaced.
+    pub fn clear(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
+        *self = Builder::default();
+    }
+
+    /// Made since the app was opened.
+    pub(crate) fn made(&self, job: &Job) -> bool {
+        self.made.contains(job)
+    }
+
+    /// Tries again one that couldn't be made.
+    pub(crate) fn retry(&mut self, job: Job) {
+        self.failed.remove(&job);
+        self.want(job);
+    }
+
+    /// How far the making of `job` has got.
+    pub(crate) fn progress(&self, job: Job) -> Building {
+        // The video's hall, being made for another rally, is made for this one too.
+        let mine = self.running.as_ref().filter(|r| r.job == job || (r.job.id == job.id && lock(&r.said).0 == "hall"));
+        let (stage, done, total) = mine.map_or_else(Default::default, |r| lock(&r.said).clone());
+        let failed = self.failed.get(&job).cloned();
+        Building {
+            building: failed.is_none() && (mine.is_some() || self.waiting == Some(job)),
+            stage,
+            done,
+            total,
+            failed,
+            held: self.held,
+        }
     }
 
     /// Moves on. While a video is being analysed this waits, as both want the
@@ -93,7 +154,9 @@ impl Builder {
         // of the same video is finished first, as it is wanted either way.
         if let (Some(next), Some(running)) = (self.waiting, &self.running)
             && next != running.job
-            && (next.id != running.job.id || lock(&running.said).0 == "bodies")
+            && (next.id != running.job.id
+                || lock(&running.said).0 == "bodies"
+                || (running.job.close.is_some() && lock(&running.said).0 != "hall"))
             && let Some(running) = self.running.take()
         {
             running.stop();
@@ -122,7 +185,7 @@ impl Builder {
         if analysing {
             return;
         }
-        if let Some(job) = self.waiting.take() {
+        if let Some(job) = self.waiting.take().or_else(|| self.ahead.take()) {
             match start(library, folders, job) {
                 Ok(running) => self.running = Some(running),
                 Err(e) => {
@@ -157,10 +220,11 @@ fn start(library: &Path, folders: &Folders, job: Job) -> Result<Running> {
     let log = library.join("logs").join(format!("{}.log", job.id));
     let before = std::fs::metadata(&log).map_or(0, |m| m.len());
     let mut command = jobs::analyser(library, folders, job.id)?;
-    command
-        .arg("--reconstruct")
-        .arg(format!("{}:{}", job.from_ms, job.to_ms))
-        .stdout(Stdio::piped());
+    match job.close {
+        Some(person) => command.arg("--setter").arg(format!("{}:{person}", job.from_ms)),
+        None => command.arg("--reconstruct").arg(format!("{}:{}", job.from_ms, job.to_ms)),
+    };
+    command.stdout(Stdio::piped());
     let mut child = command.spawn().context("starting the analyser")?;
     let said = Said::default();
     if let Some(out) = child.stdout.take() {
@@ -196,6 +260,18 @@ pub struct Lens {
     aspect: f64,
 }
 
+impl Lens {
+    pub(crate) fn of(c: &vball_geometry::Camera) -> Lens {
+        Lens {
+            eye: c.position(),
+            rotation: c.rotation,
+            focal: c.focal_px / c.width,
+            k1: c.k1,
+            aspect: c.height / c.width,
+        }
+    }
+}
+
 /// Who a body is.
 #[derive(Serialize, TS)]
 pub struct Who {
@@ -207,9 +283,9 @@ pub struct Who {
 /// The body shape chosen for each player, or for everyone not chosen.
 #[derive(Serialize, Deserialize, TS, Default)]
 pub struct Looks {
-    everyone: Option<String>,
+    pub(crate) everyone: Option<String>,
     #[serde(default)]
-    people: BTreeMap<u16, String>,
+    pub(crate) people: BTreeMap<u16, String>,
 }
 
 #[derive(Serialize, TS)]
@@ -232,7 +308,7 @@ pub struct Reconstruction {
     building: bool,
 }
 
-fn looks_of(library: &Library, id: i64) -> Result<Looks> {
+pub(crate) fn looks_of(library: &Library, id: i64) -> Result<Looks> {
     Ok(library
         .looks(id)?
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -264,7 +340,7 @@ pub fn reconstruction(app: State<App>, id: i64, from_ms: i64, to_ms: i64) -> Rep
     };
     // Made just now yet not as this app would: the analyser beside it has been
     // replaced since the app was opened, and making it again would never end.
-    let job = Job { id, from_ms, to_ms };
+    let job = Job::rally(id, from_ms, to_ms);
     let replaced = lock(&app.builder).made.contains(&job)
         && (hall.as_ref().is_some_and(hall::from_another)
             || bodies.as_ref().is_some_and(bodies::from_another));
@@ -277,7 +353,8 @@ pub fn reconstruction(app: State<App>, id: i64, from_ms: i64, to_ms: i64) -> Rep
     if building {
         lock(&app.builder).want(job);
     }
-    let who = seen(&library, id, [1, 2])
+    let teams = group::pair([1, 2], group::turned(&library, id).map_err(say)?);
+    let who = seen(&library, id, teams)
         .map_err(say)?
         .into_iter()
         .map(|s| Who {
@@ -300,13 +377,7 @@ pub fn reconstruction(app: State<App>, id: i64, from_ms: i64, to_ms: i64) -> Rep
             action: t.action,
         })
         .collect();
-    let lens = camera.map(|c| Lens {
-        eye: c.position(),
-        rotation: c.rotation,
-        focal: c.focal_px / c.width,
-        k1: c.k1,
-        aspect: c.height / c.width,
-    });
+    let lens = camera.as_ref().map(Lens::of);
     let net_m = hall::net_height(&library, id).map_err(say)?;
     Ok(Reconstruction {
         net_m,
@@ -322,12 +393,35 @@ pub fn reconstruction(app: State<App>, id: i64, from_ms: i64, to_ms: i64) -> Rep
     })
 }
 
+/// Run pose inference outside the webview process, as for rally playback.
+#[tauri::command(async)]
+pub fn player_views(app: State<App>, id: i64, person: u16, white: Option<[u8; 3]>) -> Reply<tauri::ipc::Response> {
+    let library = own_library(&app)?;
+    let mut command = jobs::analyser(library.dir(), &app.folders(), id).map_err(say)?;
+    command.arg("--player-views").arg(person.to_string());
+    // The hall's light, so that the face can be restored in neutral colours.
+    if let Some([r, g, b]) = white {
+        command.arg("--player-light").arg(format!("{r},{g},{b}"));
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(say)?;
+    // wait_with_output closes stdin, which would trigger --die-with-stdin.
+    let _keep_alive = child.stdin.take();
+    let result = child.wait_with_output().map_err(say)?;
+    if !result.status.success() {
+        return Err(format!("Could not scan the match. See logs/{id}.log in the library."));
+    }
+    Ok(tauri::ipc::Response::new(result.stdout))
+}
+
 /// How far the making of a rally's reconstruction has got.
 #[derive(Serialize, TS)]
 pub struct Building {
     /// Still to come.
     building: bool,
-    /// "hall", "bodies", or empty while it starts or waits.
+    /// "hall", "bodies", "setter", "hitter", "receiver", or empty while it starts or waits.
     stage: String,
     done: usize,
     total: usize,
@@ -338,43 +432,27 @@ pub struct Building {
 
 #[tauri::command]
 pub fn reconstruction_progress(app: State<App>, id: i64, from_ms: i64, to_ms: i64) -> Building {
-    let job = Job { id, from_ms, to_ms };
-    let builder = lock(&app.builder);
-    // The video's hall, being made for another rally, is made for this one too.
-    let mine = builder
-        .running
-        .as_ref()
-        .filter(|r| r.job == job || (r.job.id == id && lock(&r.said).0 == "hall"));
-    let (stage, done, total) = mine.map_or_else(Default::default, |r| lock(&r.said).clone());
-    let failed = builder.failed.get(&job).cloned();
-    Building {
-        building: failed.is_none() && (mine.is_some() || builder.waiting == Some(job)),
-        stage,
-        done,
-        total,
-        failed,
-        held: builder.held,
+    lock(&app.builder).progress(Job::rally(id, from_ms, to_ms))
+}
+
+/// Makes a rally's bodies before it is asked for, if they are missing: the one
+/// after the rally being watched, so that going on to it takes no waiting.
+#[tauri::command(async)]
+pub fn reconstruction_ahead(app: State<App>, id: i64, from_ms: i64, to_ms: i64) -> Reply<()> {
+    let library = own_library(&app)?;
+    let models = app.folders().models;
+    if reconstruct::problem(&models).is_none()
+        && !bodies::load(&library, id, &models, from_ms, to_ms).map_err(say)?.1
+    {
+        lock(&app.builder).prepare(Job::rally(id, from_ms, to_ms));
     }
+    Ok(())
 }
 
 /// Tries again one that couldn't be made.
 #[tauri::command]
 pub fn reconstruction_retry(app: State<App>, id: i64, from_ms: i64, to_ms: i64) {
-    let job = Job { id, from_ms, to_ms };
-    let mut builder = lock(&app.builder);
-    builder.failed.remove(&job);
-    builder.want(job);
-}
-
-/// A picture of the hall: its floor, a wall, or something standing in it.
-#[tauri::command(async)]
-pub fn reconstruction_file(app: State<App>, id: i64, name: String) -> Reply<tauri::ipc::Response> {
-    let library = own_library(&app)?;
-    library
-        .reconstruction(id, &name)
-        .map_err(say)?
-        .map(tauri::ipc::Response::new)
-        .ok_or_else(|| format!("{name} hasn't been made"))
+    lock(&app.builder).retry(Job::rally(id, from_ms, to_ms));
 }
 
 /// Chooses the body shape for a player, or for everyone without a choice of
@@ -401,4 +479,30 @@ pub fn set_look(app: State<App>, id: i64, person: Option<u16>, look: Option<Stri
     library
         .save_looks(id, &serde_json::to_vec(&looks).map_err(say)?)
         .map_err(say)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_next_rally_waits_its_turn() {
+        let (now, next) = (Job::rally(1, 0, 100), Job::rally(1, 200, 300));
+        let mut builder = Builder::default();
+        builder.prepare(next);
+        assert_eq!(builder.ahead, Some(next));
+        // The one looked at doesn't push it out, and nobody is told it is being made.
+        builder.want(now);
+        assert_eq!((builder.waiting, builder.ahead), (Some(now), Some(next)));
+        assert!(!builder.progress(next).building);
+        // Going on to it before it was begun makes it the one looked at.
+        builder.want(next);
+        assert_eq!((builder.waiting, builder.ahead), (Some(next), None));
+        // One already tried isn't tried again by itself.
+        builder.made.insert(now);
+        builder.prepare(now);
+        builder.failed.insert(next, String::new());
+        builder.prepare(next);
+        assert_eq!(builder.ahead, None);
+    }
 }

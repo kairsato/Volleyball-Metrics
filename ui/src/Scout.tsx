@@ -1,7 +1,7 @@
 import type { Season } from "./bindings/Season";
 import { pct, type Play } from "./charts";
 import { Value } from "./Team";
-import { show } from "./viz";
+import { many } from "./skills";
 
 /** Fewest events before a player is called a weak passer or a main attacker. */
 const ENOUGH = 3;
@@ -16,7 +16,7 @@ export function Scout({ data, play }: { data: Season; play: Play }) {
   const players = data.report.players.filter((p) => p.team === 1);
   const passers = players.filter((p) => p.pass.of >= ENOUGH).sort((a, b) => (a.pass.value ?? 0) - (b.pass.value ?? 0));
   const attackers = players.filter((p) => p.attacking.attempts >= ENOUGH).sort((a, b) => b.attacking.attempts - a.attacking.attempts);
-  const servers = players.filter((p) => p.serving.total >= ENOUGH && p.serving.aces.count > 0).sort((a, b) => (b.serving.aces.value ?? 0) - (a.serving.aces.value ?? 0));
+  const servers = players.filter((p) => p.serving.total >= ENOUGH && p.serving.aces.count > 0).sort((a, b) => b.serving.aces.count - a.serving.aces.count || (b.serving.aces.value ?? 0) - (a.serving.aces.value ?? 0));
   const attempts = players.reduce((n, p) => n + p.attacking.attempts, 0);
   const name = (key: number) => data.report.members.find((m) => m.key === key)?.name ?? "nobody named";
   const weakest = [...theirs.rotations].filter((r) => r.side_out.of >= ENOUGH).sort((a, b) => (a.side_out.value ?? 1) - (b.side_out.value ?? 1)).slice(0, 2);
@@ -99,7 +99,7 @@ export function Scout({ data, play }: { data: Season; play: Play }) {
           Aces <Value label="Their aces" figure={theirs.serving.aces} play={play} />, errors{" "}
           <Value label="Their serve errors" figure={theirs.serving.errors} play={play} />.
         </p>
-        {servers.length > 0 && <p>Most aces: {servers.slice(0, 2).map((p) => `${p.name} (${show(p.serving.aces.value, "share")} of ${p.serving.total})`).join(", ")}.</p>}
+        {servers.length > 0 && <p>Most aces: {servers.slice(0, 2).map((p) => `${p.name} (${p.serving.aces.count} in ${many(p.serving.total, "serve")})`).join(", ")}.</p>}
       </section>
     </div>
   );

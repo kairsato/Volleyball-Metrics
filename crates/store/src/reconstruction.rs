@@ -32,6 +32,24 @@ impl Library {
         read(self.reconstruction_dir(id).join(plain(name)?))
     }
 
+    /// The names of what is saved, each with when it was, in order of name.
+    pub fn reconstructions(&self, id: i64) -> Result<Vec<(String, std::time::SystemTime)>> {
+        let folder = match std::fs::read_dir(self.reconstruction_dir(id)) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e).context("reading the reconstruction folder"),
+        };
+        let mut out = Vec::new();
+        for entry in folder {
+            let entry = entry?;
+            if let Ok(name) = entry.file_name().into_string() {
+                out.push((name, entry.metadata()?.modified()?));
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
     pub fn save_reconstruction(&self, id: i64, name: &str, bytes: &[u8]) -> Result<()> {
         write(self.reconstruction_dir(id).join(plain(name)?), bytes)
     }
@@ -48,6 +66,27 @@ impl Library {
     pub fn save_looks(&self, id: i64, bytes: &[u8]) -> Result<()> {
         write(self.looks_file(id), bytes)
     }
+
+    pub(crate) fn faces_file(&self, id: i64) -> PathBuf {
+        self.dir.join("faces").join(format!("{id}.bin"))
+    }
+
+    /// What was measured of the faces and bodies in a video, to know its
+    /// players again. It is read from the video again if it is lost.
+    pub fn faces(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        read(self.faces_file(id))
+    }
+
+    pub fn save_faces(&self, id: i64, bytes: &[u8]) -> Result<()> {
+        write(self.faces_file(id), bytes)
+    }
+
+    pub fn forget_faces(&self, id: i64) -> Result<()> {
+        match std::fs::remove_file(self.faces_file(id)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
 fn read(path: PathBuf) -> Result<Option<Vec<u8>>> {
@@ -63,7 +102,7 @@ fn write(path: PathBuf, bytes: &[u8]) -> Result<()> {
     std::fs::create_dir_all(path.parent().context("no folder")?)?;
     let mut part = path.clone().into_os_string();
     part.push(".part");
-    std::fs::write(&part, bytes)?;
+    crate::write_through(part.as_ref(), bytes)?;
     std::fs::rename(&part, &path).with_context(|| format!("saving {}", path.display()))
 }
 

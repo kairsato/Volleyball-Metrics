@@ -1,11 +1,12 @@
-//! Teams, their rosters, which teams played in each video, and the moments the
-//! user has kept. Also backing up and restoring the whole library.
+//! Teams, their rosters and which teams played in each video. Also backing up
+//! and restoring the whole library.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -36,17 +37,24 @@ CREATE TABLE IF NOT EXISTS kits(
     video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
     team_id INTEGER NOT NULL REFERENCES teams(id) ON DELETE CASCADE,
     look BLOB NOT NULL, PRIMARY KEY(video_id, team_id));
+-- Moments kept before there were playlists, which took them in: see `playlist`.
 CREATE TABLE IF NOT EXISTS marks(
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
     from_ms INTEGER NOT NULL, to_ms INTEGER NOT NULL,
     playlist TEXT NOT NULL DEFAULT '', comment TEXT NOT NULL DEFAULT '',
     star INTEGER NOT NULL DEFAULT 0, drawing TEXT NOT NULL DEFAULT '');
+-- Heights and habits kept by earlier versions to guess names by. Nothing adds to them;
+-- they go with their player.
 CREATE TABLE IF NOT EXISTS profiles(
     video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
     player_id INTEGER NOT NULL REFERENCES roster(id) ON DELETE CASCADE,
     profile TEXT NOT NULL, PRIMARY KEY(video_id, player_id));
 CREATE TABLE IF NOT EXISTS ignored_sides(
+    video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
+    side INTEGER NOT NULL, PRIMARY KEY(video_id, side));
+-- Sides the user said are of interest, which would otherwise be ignored.
+CREATE TABLE IF NOT EXISTS kept_sides(
     video_id INTEGER NOT NULL REFERENCES videos(id) ON DELETE CASCADE,
     side INTEGER NOT NULL, PRIMARY KEY(video_id, side));
 CREATE TABLE IF NOT EXISTS ignored_teams(
@@ -96,28 +104,11 @@ pub struct MatchInfo {
     /// Practice: no score is kept.
     pub practice: bool,
     /// Sides whose players aren't of interest: ticked for this video, or for the
-    /// team in every video. Read here; changed only with `save_ignored`.
+    /// team in every video. Read here; changed only with `save_ignored`. As the
+    /// library has it this is only what was ticked; the analyser's `ignored` adds
+    /// a side whose team it doesn't know.
     #[serde(default)]
     pub ignored: [bool; 2],
-}
-
-/// A moment the user has kept.
-#[derive(Serialize, Deserialize, TS, Clone, Debug, Default, PartialEq)]
-pub struct Mark {
-    /// 0 for one not yet saved.
-    #[ts(type = "number")]
-    pub id: i64,
-    #[ts(type = "number")]
-    pub video: i64,
-    #[ts(type = "number")]
-    pub from_ms: i64,
-    #[ts(type = "number")]
-    pub to_ms: i64,
-    pub playlist: String,
-    pub comment: String,
-    pub star: bool,
-    /// Lines drawn over the picture, as JSON; empty if none.
-    pub drawing: String,
 }
 
 fn team(r: &Row) -> rusqlite::Result<Team> {
@@ -264,13 +255,15 @@ impl Library {
         Ok(())
     }
 
-    /// Whether the teams of a video have been settled, even as none.
+    /// Whether the teams of a video, or of others of its match, have been settled,
+    /// even as none.
     pub fn match_saved(&self, video: i64) -> Result<bool> {
-        Ok(self
-            .db
-            .query_row("SELECT 1 FROM matches WHERE video_id = ?1", [video], |_| Ok(()))
-            .optional()?
-            .is_some())
+        for part in self.parts(video)? {
+            if self.own_info(part.video)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a team is one whose players aren't of interest, in any video.
@@ -282,33 +275,100 @@ impl Library {
             .is_some())
     }
 
-    /// Whether one side of a video was ticked as not of interest, whoever it is.
-    pub fn side_ignored(&self, video: i64, side: usize) -> Result<bool> {
+    /// Whether one side of a video, whoever it is, was said to be ignored or not.
+    /// `None` if nothing was said, here or in others of its match.
+    pub fn side_choice(&self, video: i64, side: usize) -> Result<Option<bool>> {
+        let mut said = self.own_choice(video, side)?;
+        for (other, turned) in self.others(video)? {
+            if said.is_none() {
+                said = self.own_choice(other, if turned { 1 - side } else { side })?;
+            }
+        }
+        Ok(said)
+    }
+
+    fn own_choice(&self, video: i64, side: usize) -> Result<Option<bool>> {
         Ok(self
             .db
-            .query_row("SELECT 1 FROM ignored_sides WHERE video_id = ?1 AND side = ?2", params![video, side as i64 + 1], |_| Ok(()))
-            .optional()?
-            .is_some())
+            .query_row(
+                "SELECT 1 FROM ignored_sides WHERE video_id = ?1 AND side = ?2
+                 UNION ALL SELECT 0 FROM kept_sides WHERE video_id = ?1 AND side = ?2",
+                params![video, side as i64 + 1],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Says which sides of a video aren't of interest. A side with a named team
     /// is remembered by the team, so that it holds in every video; one without
-    /// is remembered for this video only.
-    pub fn save_ignored(&self, video: i64, teams: [Option<i64>; 2], ignored: [bool; 2]) -> Result<()> {
-        for (side, (team, on)) in teams.into_iter().zip(ignored).enumerate() {
-            self.db.execute("DELETE FROM ignored_sides WHERE video_id = ?1 AND side = ?2", params![video, side as i64 + 1])?;
-            match team {
-                Some(team) if on => self.db.execute("INSERT OR IGNORE INTO ignored_teams(team_id) VALUES (?1)", [team])?,
-                Some(team) => self.db.execute("DELETE FROM ignored_teams WHERE team_id = ?1", [team])?,
-                None if on => self.db.execute("INSERT INTO ignored_sides(video_id, side) VALUES (?1, ?2)", params![video, side as i64 + 1])?,
-                None => 0,
+    /// is remembered for this match only, and with `None` nothing is said of it.
+    pub fn save_ignored(&self, video: i64, teams: [Option<i64>; 2], ignored: [Option<bool>; 2]) -> Result<()> {
+        self.save_own_ignored(video, teams, ignored)?;
+        for (other, turned) in self.others(video)? {
+            let [a, b] = ignored;
+            let [c, d] = teams;
+            if turned {
+                self.save_own_ignored(other, [d, c], [b, a])?;
+            } else {
+                self.save_own_ignored(other, teams, ignored)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn save_own_ignored(&self, video: i64, teams: [Option<i64>; 2], ignored: [Option<bool>; 2]) -> Result<()> {
+        for (side, (team, said)) in teams.into_iter().zip(ignored).enumerate() {
+            let here = params![video, side as i64 + 1];
+            self.db.execute("DELETE FROM ignored_sides WHERE video_id = ?1 AND side = ?2", here)?;
+            self.db.execute("DELETE FROM kept_sides WHERE video_id = ?1 AND side = ?2", here)?;
+            match (team, said) {
+                (Some(team), Some(true)) => self.db.execute("INSERT OR IGNORE INTO ignored_teams(team_id) VALUES (?1)", [team])?,
+                (Some(team), Some(false)) => self.db.execute("DELETE FROM ignored_teams WHERE team_id = ?1", [team])?,
+                (None, Some(true)) => self.db.execute("INSERT INTO ignored_sides(video_id, side) VALUES (?1, ?2)", here)?,
+                (None, Some(false)) => self.db.execute("INSERT INTO kept_sides(video_id, side) VALUES (?1, ?2)", here)?,
+                (_, None) => 0,
             };
         }
         Ok(())
     }
 
+    /// What is known of the match a video shows. The videos of a group are one
+    /// match, so what was said of one counts for any that say nothing.
     pub fn match_info(&self, video: i64) -> Result<MatchInfo> {
-        let mut info = self
+        let own = self.own_info(video)?;
+        let mut practice = own.as_ref().map(|i| i.practice);
+        let mut info = own.unwrap_or(MatchInfo { video, ..MatchInfo::default() });
+        for (other, turned) in self.others(video)? {
+            let Some(said) = self.own_info(other)? else { continue };
+            let [one, two] = if turned { [said.team2, said.team1] } else { [said.team1, said.team2] };
+            if info.team1.is_none() && one != info.team2 {
+                info.team1 = one;
+            }
+            if info.team2.is_none() && two != info.team1 {
+                info.team2 = two;
+            }
+            if info.date.is_empty() {
+                info.date = said.date;
+            }
+            if info.season.is_empty() {
+                info.season = said.season;
+            }
+            practice = practice.or(Some(said.practice));
+        }
+        info.practice = practice.unwrap_or(false);
+        for (side, team) in [info.team1, info.team2].into_iter().enumerate() {
+            info.ignored[side] = self.side_choice(video, side)? == Some(true)
+                || match team {
+                    Some(team) => self.team_ignored(team)?,
+                    None => false,
+                };
+        }
+        Ok(info)
+    }
+
+    /// What was said of one video, whatever match it is part of.
+    fn own_info(&self, video: i64) -> Result<Option<MatchInfo>> {
+        Ok(self
             .db
             .query_row(
                 "SELECT date, season, team1, team2, practice FROM matches WHERE video_id = ?1",
@@ -325,44 +385,54 @@ impl Library {
                     })
                 },
             )
-            .optional()?
-            .unwrap_or(MatchInfo {
-                video,
-                ..MatchInfo::default()
-            });
-        for (side, team) in [info.team1, info.team2].into_iter().enumerate() {
-            info.ignored[side] = self.side_ignored(video, side)?
-                || match team {
-                    Some(team) => self.team_ignored(team)?,
-                    None => false,
-                };
-        }
-        Ok(info)
+            .optional()?)
     }
 
+    /// Records what is known of the match a video shows. Others of its videos that
+    /// say something else are put right. A team they don't name isn't written there:
+    /// which videos name it is what tells the sides of each apart.
     pub fn save_match_info(&self, m: &MatchInfo) -> Result<()> {
         ensure!(
             m.team1.is_none() || m.team1 != m.team2,
             "the two sides can't be the same team"
         );
+        self.save_own_info(m.video, [m.team1, m.team2], m)?;
+        for (other, turned) in self.others(m.video)? {
+            if let Some(had) = self.own_info(other)? {
+                let [one, two] = if turned { [m.team2, m.team1] } else { [m.team1, m.team2] };
+                self.save_own_info(other, [had.team1.and(one), had.team2.and(two)], m)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The teams a video names itself, whatever match it is part of.
+    pub fn own_teams(&self, video: i64) -> Result<[Option<i64>; 2]> {
+        Ok(self.own_info(video)?.map_or([None, None], |i| [i.team1, i.team2]))
+    }
+
+    /// Changes over which side of a video is which of its own teams.
+    pub fn swap_own_teams(&self, video: i64) -> Result<()> {
+        self.db.execute("UPDATE matches SET team1 = team2, team2 = team1 WHERE video_id = ?1", [video])?;
+        Ok(())
+    }
+
+    fn save_own_info(&self, video: i64, teams: [Option<i64>; 2], m: &MatchInfo) -> Result<()> {
         self.db.execute(
             "INSERT OR REPLACE INTO matches(video_id, date, season, team1, team2, practice)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                m.video,
-                m.date.trim(),
-                m.season.trim(),
-                m.team1,
-                m.team2,
-                m.practice
-            ],
+            params![video, m.date.trim(), m.season.trim(), teams[0], teams[1], m.practice],
         )?;
         Ok(())
     }
 
     /// The user can supply a result even when the recording ends early.
-    /// Store the side, so renaming either team keeps the same result.
+    /// Store the side, so renaming either team keeps the same result. The videos
+    /// of a group have one result between them.
     pub fn match_winner(&self, video: i64) -> Result<Option<u8>> {
+        if let Some(of_group) = self.group_winner(video)? {
+            return Ok(of_group);
+        }
         Ok(self
             .db
             .query_row(
@@ -374,6 +444,9 @@ impl Library {
     }
 
     pub fn set_match_winner(&self, video: i64, winner: Option<u8>) -> Result<()> {
+        if self.set_group_winner(video, winner)? {
+            return Ok(());
+        }
         if let Some(side) = winner {
             self.db.execute(
                 "INSERT OR REPLACE INTO match_results(video_id, winner) VALUES (?1, ?2)",
@@ -406,28 +479,6 @@ impl Library {
         Ok(rows)
     }
 
-    /// How a named player looked and played in a video, for recognising them in
-    /// the next one.
-    pub fn save_profile(&self, video: i64, player: i64, json: &str) -> Result<()> {
-        self.db.execute(
-            "INSERT OR REPLACE INTO profiles(video_id, player_id, profile) VALUES (?1, ?2, ?3)",
-            params![video, player, json],
-        )?;
-        Ok(())
-    }
-
-    /// (video, player, profile) for everyone on a team's roster.
-    pub fn profiles(&self, team: i64) -> Result<Vec<(i64, i64, String)>> {
-        let mut q = self.db.prepare(
-            "SELECT p.video_id, p.player_id, p.profile FROM profiles p
-             JOIN roster r ON r.id = p.player_id WHERE r.team_id = ?1",
-        )?;
-        let rows = q
-            .query_map([team], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
     /// Rewrites the database so that deleted rows don't linger in its file.
     pub fn compact(&self) -> Result<()> {
         self.db
@@ -449,69 +500,6 @@ impl Library {
         std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
     }
 
-    /// Kept moments, of one video or of all of them.
-    pub fn marks(&self, video: Option<i64>) -> Result<Vec<Mark>> {
-        let mut q = self.db.prepare(
-            "SELECT id, video_id, from_ms, to_ms, playlist, comment, star, drawing FROM marks
-             WHERE ?1 IS NULL OR video_id = ?1 ORDER BY video_id, from_ms, id",
-        )?;
-        let rows = q
-            .query_map([video], |r| {
-                Ok(Mark {
-                    id: r.get(0)?,
-                    video: r.get(1)?,
-                    from_ms: r.get(2)?,
-                    to_ms: r.get(3)?,
-                    playlist: r.get(4)?,
-                    comment: r.get(5)?,
-                    star: r.get(6)?,
-                    drawing: r.get(7)?,
-                })
-            })?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
-    }
-
-    pub fn save_mark(&self, m: &Mark) -> Result<i64> {
-        ensure!(m.to_ms > m.from_ms, "a moment has to end after it starts");
-        if m.id > 0 {
-            self.db.execute(
-                "UPDATE marks SET from_ms = ?2, to_ms = ?3, playlist = ?4, comment = ?5,
-                 star = ?6, drawing = ?7 WHERE id = ?1",
-                params![
-                    m.id,
-                    m.from_ms,
-                    m.to_ms,
-                    m.playlist.trim(),
-                    m.comment,
-                    m.star,
-                    m.drawing
-                ],
-            )?;
-            Ok(m.id)
-        } else {
-            self.db.execute(
-                "INSERT INTO marks(video_id, from_ms, to_ms, playlist, comment, star, drawing)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![
-                    m.video,
-                    m.from_ms,
-                    m.to_ms,
-                    m.playlist.trim(),
-                    m.comment,
-                    m.star,
-                    m.drawing
-                ],
-            )?;
-            Ok(self.db.last_insert_rowid())
-        }
-    }
-
-    pub fn remove_mark(&self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM marks WHERE id = ?1", [id])?;
-        Ok(())
-    }
-
     /// Copies everything but the videos and their playback copies into a new
     /// folder inside `to`, and returns it.
     pub fn backup(&self, to: &Path) -> Result<PathBuf> {
@@ -530,7 +518,7 @@ impl Library {
 }
 
 /// The folders of a library that a backup holds besides the database.
-const PARTS: [&str; 6] = ["tracks", "identity", "games", "external", "technique", "looks"];
+const PARTS: [&str; 7] = ["tracks", "identity", "games", "external", "technique", "looks", "sound"];
 
 /// Puts a backup in place of the library in `into`, which nothing may have
 /// open. What was there is kept in a folder beside it, returned.
@@ -543,21 +531,82 @@ pub fn restore(from: &Path, into: &Path) -> Result<PathBuf> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let kept = into.join(format!("before-restore-{now}"));
     std::fs::create_dir_all(&kept)?;
+    let same: HashSet<Listed> = listed(&into.join("library.db"))?
+        .intersection(&listed(&from.join("library.db"))?)
+        .cloned()
+        .collect();
+    let mut moved = Vec::new();
+    if let Err(e) = swap(from, into, &kept, &same, &mut moved) {
+        // Put back as it was: half of one library and half of another is neither.
+        for (was, aside) in moved.iter().rev() {
+            if was.is_dir() {
+                std::fs::remove_dir_all(was)?;
+            } else if was.exists() {
+                std::fs::remove_file(was)?;
+            }
+            std::fs::rename(aside, was).with_context(|| format!("putting {} back", was.display()))?;
+        }
+        let _ = std::fs::remove_dir_all(&kept);
+        return Err(e.context("the backup wasn't restored, and the library is as it was"));
+    }
+    // Measurements of faces are in no backup, and these are of other videos.
+    // They are read from the videos again.
+    let faces = into.join("faces");
+    if faces.exists() {
+        std::fs::remove_dir_all(faces)?;
+    }
+    Ok(kept)
+}
+
+/// Moves the library out of the way and the backup into its place, noting what
+/// was moved from where to where. `same` are the videos in both.
+fn swap(from: &Path, into: &Path, kept: &Path, same: &HashSet<Listed>, moved: &mut Vec<(PathBuf, PathBuf)>) -> Result<()> {
+    let mut aside = |old: PathBuf, new: PathBuf| -> Result<()> {
+        std::fs::rename(&old, &new).with_context(|| format!("moving {} out of the way", old.display()))?;
+        moved.push((old, new));
+        Ok(())
+    };
     for part in PARTS
         .iter()
         .chain(&["library.db", "library.db-wal", "library.db-shm"])
     {
         let old = into.join(part);
         if old.exists() {
-            std::fs::rename(&old, kept.join(part))
-                .with_context(|| format!("moving {} out of the way", old.display()))?;
+            aside(old, kept.join(part))?;
+        }
+    }
+    // These are in no backup. One made of a video the backup doesn't have would
+    // be shown for the next video added, which is given that one's number.
+    for part in ["proxies", "reconstruction", "court-pictures"] {
+        let Ok(files) = std::fs::read_dir(into.join(part)) else { continue };
+        for file in files {
+            let file = file?;
+            let name = file.file_name();
+            let number: String = name.to_string_lossy().chars().take_while(char::is_ascii_digit).collect();
+            if !same.iter().any(|(id, ..)| id.to_string() == number) {
+                std::fs::create_dir_all(kept.join(part))?;
+                aside(file.path(), kept.join(part).join(name))?;
+            }
         }
     }
     std::fs::copy(from.join("library.db"), into.join("library.db"))?;
     for part in PARTS {
         copy_folder(&from.join(part), &into.join(part))?;
     }
-    Ok(kept)
+    Ok(())
+}
+
+/// A video's number, where it is, and when it was added.
+type Listed = (i64, String, i64);
+
+fn listed(db: &Path) -> Result<HashSet<Listed>> {
+    if !db.is_file() {
+        return Ok(HashSet::new());
+    }
+    let db = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut q = db.prepare("SELECT id, path, added_ms FROM videos")?;
+    let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn copy_folder(from: &Path, to: &Path) -> Result<()> {
@@ -585,7 +634,7 @@ mod tests {
     use crate::NewVideo;
 
     #[test]
-    fn teams_rosters_and_marks_are_kept_and_restored() {
+    fn teams_and_rosters_are_kept_and_restored() {
         let root = std::env::temp_dir().join(format!("vball-season-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (dir, out) = (root.join("library"), root.join("backups"));
@@ -627,10 +676,13 @@ mod tests {
         assert!(lib.set_match_winner(video, Some(3)).is_err());
         lib.set_match_winner(video, Some(2)).unwrap();
         // A named side is ignored by its team; an unnamed one in this video only.
-        lib.save_ignored(video, [Some(team), None], [true, true]).unwrap();
+        assert_eq!(lib.side_choice(video, 1).unwrap(), None);
+        lib.save_ignored(video, [Some(team), None], [Some(true); 2]).unwrap();
         assert_eq!(lib.match_info(video).unwrap().ignored, [true, true]);
-        assert!(lib.team_ignored(team).unwrap() && !lib.side_ignored(video, 0).unwrap());
-        lib.save_ignored(video, [Some(team), None], [false, false]).unwrap();
+        assert!(lib.team_ignored(team).unwrap() && lib.side_choice(video, 0).unwrap().is_none());
+        assert_eq!(lib.side_choice(video, 1).unwrap(), Some(true));
+        lib.save_ignored(video, [Some(team), None], [Some(false); 2]).unwrap();
+        assert_eq!(lib.side_choice(video, 1).unwrap(), Some(false));
         assert_eq!(lib.match_info(video).unwrap(), info);
         assert!(
             lib.save_match_info(&MatchInfo {
@@ -639,25 +691,24 @@ mod tests {
             })
             .is_err()
         );
-        let mut mark = Mark {
-            video,
-            from_ms: 100,
-            to_ms: 900,
-            star: true,
-            ..Mark::default()
-        };
-        mark.id = lib.save_mark(&mark).unwrap();
-        assert_eq!(lib.marks(Some(video)).unwrap(), vec![mark]);
         lib.save_game(video, "{}").unwrap();
         lib.save_external_index(video, "{}").unwrap();
         lib.save_technique(video, "100-1", b"{}").unwrap();
+        lib.save_faces(video, b"numbers").unwrap();
 
         let copy = lib.backup(&out).unwrap();
         lib.remove_team(team).unwrap();
+        // One of a video the backup has, and one of a video added since.
+        std::fs::create_dir_all(dir.join("proxies")).unwrap();
+        let proxy = |id: i64| dir.join("proxies").join(format!("{id}.mp4"));
+        std::fs::write(proxy(video), "this").unwrap();
+        std::fs::write(proxy(video + 1), "another").unwrap();
         assert_eq!(lib.match_info(video).unwrap().team1, None);
         drop(lib);
         let kept = restore(&copy, &dir).unwrap();
         assert!(kept.join("library.db").is_file());
+        assert!(proxy(video).is_file() && !proxy(video + 1).exists());
+        assert!(kept.join("proxies").join(format!("{}.mp4", video + 1)).is_file());
         let lib = Library::open(&dir).unwrap();
         assert_eq!(lib.teams().unwrap().len(), 1);
         assert_eq!(lib.match_info(video).unwrap().team1, Some(team));
@@ -667,8 +718,24 @@ mod tests {
         assert_eq!(lib.game(video).unwrap().as_deref(), Some("{}"));
         assert_eq!(lib.external_index(video).unwrap().as_deref(), Some("{}"));
         assert!(lib.technique(video, "100-1").unwrap().is_some());
+        // Faces are never put in a backup, nor left for another library's videos.
+        assert!(!copy.join("faces").exists());
+        assert_eq!(lib.faces(video).unwrap(), None);
         assert!(restore(&out, &dir).is_err());
         drop(lib);
+        // One that can't be finished leaves the library as it was. Windows won't
+        // move a folder with a file open in it.
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(dir.join("sound")).unwrap();
+            let open = std::fs::File::create(dir.join("sound").join("open")).unwrap();
+            assert!(restore(&copy, &dir).is_err());
+            drop(open);
+            let lib = Library::open(&dir).unwrap();
+            assert_eq!(lib.game(video).unwrap().as_deref(), Some("{}"));
+            assert_eq!(lib.match_winner(video).unwrap(), None);
+            assert!(proxy(video).is_file());
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }

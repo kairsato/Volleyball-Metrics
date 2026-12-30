@@ -783,7 +783,7 @@ mod tests {
     const RIGHT: [f32; 4] = [0.7, 0.4, 0.8, 0.8];
 
     fn act(t_ms: i64, action: Move, player: Option<u32>, confidence: f32) -> ActionRow {
-        ActionRow { t_ms, action, player, confidence: Some(confidence), source: None }
+        ActionRow { t_ms, action, player, confidence: Some(confidence), source: None, free: false }
     }
 
     fn by_hand(a: ActionRow) -> ActionRow {
@@ -791,7 +791,7 @@ mod tests {
     }
 
     fn rally(from_ms: i64, to_ms: i64, won: u8, confidence: f32) -> RallyRow {
-        RallyRow { from_ms, to_ms, served: Some(1), won: Some(won), confidence: Some(confidence), source: None, why: None }
+        RallyRow { from_ms, to_ms, served: Some(1), won: Some(won), confidence: Some(confidence), source: None, why: None, sure: None }
     }
 
     fn person(id: u32, name: Option<&str>, team: u8) -> PersonRow {

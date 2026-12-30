@@ -7,7 +7,8 @@ import type { Tab } from "./Team";
 export type Place =
   | { at: "matches" }
   | { at: "players" }
-  | { at: "player"; team: number; key: number }
+  /** A player over all their teams, or for one of them. */
+  | { at: "player"; key: number; team: number | null }
   | { at: "teams" }
   | { at: "team"; id: number; tab: Tab }
   | { at: "settings" };

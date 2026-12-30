@@ -11,7 +11,7 @@ use vball_store::Library;
 use vball_vision::runtime::Device;
 
 /// A video by its number in the library, or by part of its file name.
-fn find(library: &Library, video: &str) -> Result<i64> {
+pub fn find(library: &Library, video: &str) -> Result<i64> {
     if let Ok(id) = video.parse() {
         return Ok(library.get(id)?.video.id);
     }

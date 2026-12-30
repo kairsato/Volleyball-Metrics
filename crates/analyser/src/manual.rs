@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use vball_events::game::Edit;
+use vball_events::touch::Action;
 use vball_geometry::Camera;
 use vball_geometry::entry::{CourtEntry, fit};
 use vball_identity::Example;
@@ -199,6 +200,7 @@ fn correct(x: &mut External, edit: &Edit) {
             if served.is_some() || won.is_some() || void.is_some() {
                 r.source = Some(Source::Manual);
                 r.confidence = Some(1.0);
+                r.sure = None;
             }
             let from = r.from_ms;
             if let Some(void) = void {
@@ -210,6 +212,8 @@ fn correct(x: &mut External, edit: &Edit) {
         }
         Edit::Span { from_ms, to_ms } if to_ms > from_ms => {
             x.rallies.retain(|r| !overlaps((r.from_ms, r.to_ms), (from_ms, to_ms)));
+            // Or one starting where a rally struck out did would be struck out too.
+            x.voided.retain(|v| x.rallies.iter().any(|r| r.from_ms == *v));
             let at = x.rallies.partition_point(|r| r.from_ms < from_ms);
             x.rallies.insert(
                 at,
@@ -221,10 +225,24 @@ fn correct(x: &mut External, edit: &Edit) {
                     confidence: Some(1.0),
                     source: Some(Source::Manual),
                     why: None,
+                    sure: None,
                 },
             );
         }
         Edit::Span { .. } => {}
+        // Another version is as it was made: what isn't the match is struck out.
+        Edit::Period { from_ms, to_ms, counts } => {
+            let within: Vec<i64> = x
+                .rallies
+                .iter()
+                .filter(|r| (from_ms..to_ms).contains(&((r.from_ms + r.to_ms) / 2)))
+                .map(|r| r.from_ms)
+                .collect();
+            x.voided.retain(|v| !within.contains(v));
+            if !counts {
+                x.voided.extend(within);
+            }
+        }
         Edit::Touch { at_ms, person, action, gone, spot } => {
             let Some(i) = x.actions.iter().position(|a| a.t_ms == at_ms) else { return };
             if gone == Some(true) {
@@ -237,7 +255,7 @@ fn correct(x: &mut External, edit: &Edit) {
                 a.player = player;
             }
             if let Some(action) = action {
-                a.action = action.into();
+                a.set(action);
             }
             a.confidence = Some(1.0);
             a.source = Some(Source::Manual);
@@ -253,6 +271,7 @@ fn correct(x: &mut External, edit: &Edit) {
                     player,
                     confidence: Some(1.0),
                     source: Some(Source::Manual),
+                    free: action == Action::FreeBall,
                 },
             );
         }
@@ -317,7 +336,6 @@ pub(crate) fn apply(x: &mut External, layer: &Layer, width: u32, height: u32) {
 mod tests {
     use super::*;
     use crate::external::{Move, PersonRow, PlayerRow};
-    use vball_events::touch::Action;
 
     const LEFT: [f32; 4] = [0.1, 0.4, 0.2, 0.8];
     const RIGHT: [f32; 4] = [0.7, 0.4, 0.8, 0.8];
@@ -337,8 +355,9 @@ mod tests {
                 confidence: Some(0.5),
                 source: None,
                 why: None,
+                sure: None,
             }],
-            actions: vec![ActionRow { t_ms: 1000, action: Move::Serve, player: Some(1), confidence: None, source: None }],
+            actions: vec![ActionRow { t_ms: 1000, action: Move::Serve, player: Some(1), confidence: None, source: None, free: false }],
             ..Default::default()
         };
         for t in (0..5000).step_by(100) {
@@ -370,6 +389,11 @@ mod tests {
         assert_eq!(x.voided, [0]);
         apply(&mut x, &layer("rallies", vec![said(None, Some(false))]), 1920, 1080);
         assert!(x.voided.is_empty());
+        // A rally marked in the place of one struck out counts.
+        let marked = What::Match(Edit::Span { from_ms: 0, to_ms: 3000 });
+        apply(&mut x, &layer("rallies", vec![said(None, Some(true)), marked]), 1920, 1080);
+        assert_eq!((x.rallies[0].from_ms, x.rallies[0].to_ms), (0, 3000));
+        assert!(x.voided.is_empty());
     }
 
     #[test]
@@ -383,6 +407,12 @@ mod tests {
         // The place chosen wins over the number, which may have changed since.
         assert_eq!((x.actions[1].player, x.actions[1].action), (Some(2), Move::from(Action::Attack)));
         assert_eq!((x.actions[0].t_ms, x.actions[0].player), (500, Some(1)));
+        // A free ball stays one, though a file has no word for it, until it is said to be something else.
+        for action in [Action::FreeBall, Action::Attack] {
+            let said = What::Match(Edit::Touch { at_ms: 1000, person: None, action: Some(action), gone: None, spot: None });
+            apply(&mut x, &layer("actions", vec![said]), 1920, 1080);
+            assert_eq!(x.actions[1].done(), action);
+        }
         let gone = What::Match(Edit::Touch { at_ms: 500, person: None, action: None, gone: Some(true), spot: None });
         apply(&mut x, &layer("actions", vec![gone]), 1920, 1080);
         assert_eq!(x.actions.len(), 1);

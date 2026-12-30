@@ -293,6 +293,7 @@ pub fn read(text: &str) -> Result<(Record, [String; 2])> {
                     let index = record.rallies.len() as u32;
                     record.rallies.push(Rally {
                         video: 0,
+                        game: 0,
                         set,
                         from_ms,
                         to_ms: ms.max(last_ms + 1000),

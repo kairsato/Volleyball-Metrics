@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { api } from "./api";
 import { pct } from "./charts";
-import { record, useSquads } from "./squads";
+import { namedOpponents, useSquads } from "./squads";
 
 export function TeamsPage({ onOpen }: { onOpen: (id: number) => void }) {
   const { squads, trouble } = useSquads();
@@ -25,12 +25,12 @@ export function TeamsPage({ onOpen }: { onOpen: (id: number) => void }) {
       </header>
       {(trouble || said) && <p role="alert" className="text-bad">{trouble ?? said}</p>}
       {!squads && !trouble && <p role="status" className="text-dim">Adding up the matches…</p>}
-      {squads?.length === 0 && <p className="text-dim">No teams yet. Add one here, or name the teams of a match from its “Teams & names”.</p>}
+      {squads?.length === 0 && <p className="text-dim">No teams yet. Add one here, or name the teams of a match under “Teams” beside its video.</p>}
       <ul className="grid gap-3 grid-cols-[repeat(auto-fill,minmax(min(100%,24rem),1fr))]">
         {squads?.map(({ team, roster, season }) => {
           const won = season.matches.reduce((n, m) => n + m.points.count, 0);
           const of = season.matches.reduce((n, m) => n + m.points.of, 0);
-          const opponents = record(season);
+          const opponents = namedOpponents(season);
           return (
             <li key={team.id}>
               <button className="card flex h-full w-full cursor-pointer flex-col gap-2 text-left hover:border-accent" onClick={() => onOpen(team.id)}>
@@ -46,7 +46,7 @@ export function TeamsPage({ onOpen }: { onOpen: (id: number) => void }) {
                     </span>
                   ))}
                 </span>
-                {opponents.length > 0 && <span className="truncate text-xs text-dim">Played: {opponents.map((o) => o.name).join(", ")}</span>}
+                {opponents.length > 0 && <span className="truncate text-xs text-dim">Played: {opponents.join(", ")}</span>}
               </button>
             </li>
           );

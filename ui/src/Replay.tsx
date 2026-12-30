@@ -205,7 +205,7 @@ export function LiveMap({ id, rally, ms, stamp }: { id: number; rally: Rally | u
   const line = (a: [number, number], b: [number, number], more = {}) => <line x1={a[0]} y1={a[1]} x2={b[0]} y2={b[1]} {...more} />;
   return (
     <section
-      className="pointer-events-none absolute bottom-2 left-2 rounded bg-black/75 p-1 text-white"
+      className="glass pointer-events-none absolute bottom-3 left-3 rounded-xl p-1.5"
       style={{ width: width > 14 ? "min(15rem, 45%)" : "min(9rem, 30%)" }}
       aria-label="Court map"
       data-testid="map"
@@ -273,7 +273,7 @@ export function Replay({ id, rally, ms, stamp }: { id: number; rally: Rally | un
   const turn = (by: number, rise: number) =>
     setView({ turn: view.turn + by, rise: Math.min(1.5, Math.max(0.02, view.rise + rise)) });
   return (
-    <section className="absolute bottom-2 right-2 w-[min(28rem,60%)] rounded-xl border border-line bg-panel p-1" aria-label="3D replay">
+    <section className="absolute bottom-3 right-3 w-[min(28rem,60%)] rounded-xl border border-line bg-panel p-1.5 shadow-lg" aria-label="3D replay">
       {!rally ? (
         <p className="p-2 text-xs text-dim">Play or choose a rally to see it in 3D.</p>
       ) : (

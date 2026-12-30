@@ -12,7 +12,7 @@ use std::f64::consts::{PI, TAU};
 use vball_events::touch::Action;
 use vball_geometry::Camera;
 
-use super::bodies::{Body, PoseFrame, UNNAMED};
+use super::bodies::{Body, PoseFrame, UNNAMED, motion};
 use super::smooth::N;
 
 /// On court for each side.
@@ -91,7 +91,7 @@ fn middle(mut values: Vec<f64>) -> f64 {
 }
 
 /// Where someone mostly was.
-fn mostly(frames: &[PoseFrame]) -> V2 {
+pub(super) fn mostly(frames: &[PoseFrame]) -> V2 {
     [0, 1].map(|c| middle(frames.iter().map(|f| at_of(f)[c]).collect()))
 }
 
@@ -181,7 +181,7 @@ fn sides_of(people: &[Body]) -> Vec<usize> {
 }
 
 /// Whether they were about the court, not on a stand or bench beside it.
-fn on_court(body: &Body) -> bool {
+pub(super) fn on_court(body: &Body) -> bool {
     let [x, y] = mostly(&body.frames);
     (-0.6..=9.6).contains(&x) && (-3.5..=21.5).contains(&y)
 }
@@ -611,6 +611,15 @@ impl Gap<'_> {
                 p.at = at(t);
                 p
             };
+            // A moment out of sight: every bone goes on turning as it was.
+            let turns = match (self.before, self.after) {
+                (Some(a), Some(b)) if short => {
+                    let f = (t - a.t_ms) as f64 / (b.t_ms - a.t_ms).max(1) as f64;
+                    let (a, b) = (a.turns.as_ref(), b.turns.as_ref());
+                    a.zip(b).map(|(a, b)| motion::between(a, b, f))
+                }
+                _ => None,
+            };
             out.push(PoseFrame {
                 t_ms: t,
                 at: [posed_now.at[0] as f32, posed_now.at[1] as f32],
@@ -622,6 +631,7 @@ impl Gap<'_> {
                     .map(|v| (v * 1000.0).round().clamp(-30000.0, 30000.0) as i16)
                     .collect(),
                 sure: 0.0,
+                turns,
             });
         }
         out
@@ -1277,6 +1287,7 @@ mod tests {
                 .map(|v| (v * 1000.0).round() as i16)
                 .collect(),
             sure: 0.9,
+            turns: None,
         }
     }
 

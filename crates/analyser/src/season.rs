@@ -5,28 +5,30 @@
 //! A person is tied to a roster by the name the user gave them, so the tie
 //! holds however often a video is worked out again.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use vball_core::tracks::LOOK;
-use vball_geometry::Camera;
 use vball_stats::acts::Seen;
 use vball_stats::coach::{Choices, Coach, Squad};
-use vball_stats::load::{Load, Stand, defence};
+use vball_stats::load::{Load, Stand};
 use vball_stats::ratings::Rating;
 use vball_stats::report::{Figure, Report, report};
-use vball_stats::{Action, Member, Record};
+use vball_stats::{Member, Record};
 use vball_store::{Library, MatchInfo, RosterEntry, Team, Video};
 
-use crate::events::{self, players};
-use crate::identify::{camera, forget_name, summary};
-use crate::stats;
+use crate::events;
+use crate::group;
+use crate::identify::{forget_name, summary};
+use crate::recognise::{self, Looks};
+use crate::stats::{self, Whole};
 
 /// Keys of players on no roster start here, above any roster id.
-const LOOSE: u32 = 1 << 30;
+pub(crate) const LOOSE: u32 = 1 << 30;
 
 fn same(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
@@ -72,6 +74,26 @@ pub fn seen(library: &Library, id: i64, teams: [u8; 2]) -> Result<Vec<Seen>> {
         .unwrap_or_default())
 }
 
+/// Heights and standing reaches the user gave on the roster, in metres, by the
+/// player's number in the video. Of one name's seasons, the video's own counts
+/// first, then the latest that says.
+pub fn measured(library: &Library, id: i64) -> Result<BTreeMap<u16, [Option<f64>; 2]>> {
+    let info = library.match_info(id)?;
+    let rosters = rosters(library, &info)?;
+    let mut out = BTreeMap::new();
+    for p in crate::identify::active_summary(library, id)?.iter().flat_map(|s| &s.people) {
+        let (Some(name), 1..=2) = (&p.name, p.team) else { continue };
+        let mut mine: Vec<&RosterEntry> = rosters[usize::from(p.team) - 1].iter().filter(|r| same(&r.name, name)).collect();
+        mine.sort_by_key(|r| (r.season == info.season, r.season.clone()));
+        let said = |of: fn(&RosterEntry) -> Option<u32>| mine.iter().rev().find_map(|r| of(r)).map(|cm| f64::from(cm) / 100.0);
+        let found = [said(|r| r.height_cm), said(|r| r.reach_cm)];
+        if found.iter().any(Option::is_some) {
+            out.insert(p.id, found);
+        }
+    }
+    Ok(out)
+}
+
 /// What the two sides of a video are called.
 pub fn team_names(library: &Library, id: i64) -> Result<[String; 2]> {
     let info = library.match_info(id)?;
@@ -103,13 +125,27 @@ pub struct TrendPlayer {
     pub ratings: Vec<Rating>,
 }
 
+/// One video of a match.
+#[derive(Serialize, TS, Clone, Debug)]
+pub struct InVideo {
+    #[ts(type = "number")]
+    pub id: i64,
+    pub name: String,
+}
+
 /// A team's figures in one match.
 #[derive(Serialize, TS, Clone, Debug)]
 pub struct Trend {
+    /// Its first video.
     #[ts(type = "number")]
     pub video: i64,
+    /// All of them, in order.
+    pub videos: Vec<InVideo>,
     pub date: String,
     pub name: String,
+    /// What the team is called.
+    pub team: String,
+    /// Nothing if nobody has said who they were.
     pub opponent: String,
     pub points: Figure,
     pub side_out: Figure,
@@ -135,11 +171,20 @@ pub struct Season {
 }
 
 /// What one match adds to a team's figures.
-struct Counted {
-    record: Record,
-    loads: HashMap<u32, Vec<Load>>,
-    stands: Vec<Stand>,
-    trend: Option<Trend>,
+#[derive(Clone)]
+pub(crate) struct Counted {
+    pub record: Record,
+    pub loads: HashMap<u32, Vec<Load>>,
+    pub stands: Vec<Stand>,
+    pub trend: Option<Trend>,
+}
+
+/// A team's matches, each counted with the team as team 1.
+pub(crate) struct Gathered {
+    /// Oldest first, each with what it is put in order by.
+    pub matches: Vec<((String, i64), Arc<Counted>)>,
+    pub waiting: Vec<String>,
+    pub seasons: Vec<String>,
 }
 
 /// Matches already counted, so that choosing a season doesn't read every one of
@@ -156,24 +201,21 @@ fn set_scores(record: &Record) -> Vec<[u32; 2]> {
     out.into_values().collect()
 }
 
-/// Counts one match for the team that is `ours` of `[1, 2]`. `None` until its
-/// rallies are worked out.
+/// Counts one match for the team that is `ours` of `[1, 2]`, over all its videos.
+/// `names` are the team's and its opponent's. `None` until some of its rallies are
+/// worked out.
 fn count(
     library: &Library,
     info: &MatchInfo,
-    video: &Video,
+    videos: &[Video],
+    counted: &[group::Counted],
     ours: [u8; 2],
-    seen: &[Seen],
-    opponent: &str,
+    seen: &[Vec<Seen>],
+    names: [&str; 2],
 ) -> Result<Option<Counted>> {
-    let Some((mut record, mut loads)) = stats::of_video(library, video.id, seen, ours)? else {
+    let Some(Whole { mut record, mut loads, mut stands }) = stats::whole(library, counted, seen, ours)? else {
         return Ok(None);
     };
-    let mut stands = Vec::new();
-    if let Some(camera) = camera(library, video.id)? {
-        let by_local: HashMap<u16, &Member> = seen.iter().map(|s| (s.local, &s.member)).collect();
-        stands = defence(&record, &players(library, video.id, &camera)?, &by_local);
-    }
     // Who someone unnamed is can't be carried from one match to the next, so
     // over matches they count for their team and for nobody in particular.
     for act in &mut record.acts {
@@ -186,10 +228,12 @@ fn count(
     stands.retain(|s| s.player < LOOSE);
     let one = report(&record, &loads);
     let trend = one.teams.iter().find(|t| t.team == 1).map(|t| Trend {
-        video: video.id,
+        video: videos[0].id,
+        videos: videos.iter().map(|v| InVideo { id: v.id, name: v.name.clone() }).collect(),
         date: info.date.clone(),
-        name: video.name.clone(),
-        opponent: opponent.to_string(),
+        name: videos.iter().map(|v| v.name.as_str()).collect::<Vec<_>>().join(" + "),
+        team: names[0].to_string(),
+        opponent: names[1].to_string(),
         points: t.points.clone(),
         side_out: t.side_out.clone(),
         efficiency: t.attacking.efficiency.clone(),
@@ -236,9 +280,30 @@ pub fn season(
         .find(|t| t.id == team)
         .context("there is no such team")?
         .clone();
-    let mut videos = Vec::new();
+    let Gathered { matches, waiting, seasons } = gather(library, &team, season, cache)?;
+    let (report, matches, all) = together(matches.iter().map(|(_, m)| m.as_ref()));
+    Ok((
+        Season {
+            team,
+            report,
+            matches,
+            waiting,
+            seasons,
+        },
+        all,
+    ))
+}
+
+/// Counts every match of a team, or those of one season.
+pub(crate) fn gather(library: &Library, team: &Team, season: Option<&str>, cache: &mut Cache) -> Result<Gathered> {
+    let mut found = Vec::new();
     let mut seasons = Vec::new();
-    for entry in library.list()? {
+    let entries = library.list()?;
+    for entry in &entries {
+        // A match in several videos is met once, at its first.
+        if entry.group.is_some_and(|g| g.place > 0) {
+            continue;
+        }
         let info = library.match_info(entry.video.id)?;
         if info.team1 != Some(team.id) && info.team2 != Some(team.id) {
             continue;
@@ -247,43 +312,52 @@ pub fn season(
             seasons.push(info.season.clone());
         }
         if season.is_none_or(|s| s == info.season) {
-            videos.push((info, entry.video));
+            let parts = library.parts(entry.video.id)?;
+            let videos: Vec<Video> = parts.iter().filter_map(|p| entries.iter().find(|e| e.video.id == p.video)).map(|e| e.video.clone()).collect();
+            found.push((info, parts, videos));
         }
     }
     seasons.sort();
-    videos.sort_by(|a, b| (&a.0.date, a.1.added_ms).cmp(&(&b.0.date, b.1.added_ms)));
+    found.sort_by(|a, b| (&a.0.date, a.2[0].added_ms).cmp(&(&b.0.date, b.2[0].added_ms)));
 
-    let mut all = Record::default();
-    let mut loads = HashMap::new();
-    let mut stands = Vec::new();
     let mut matches = Vec::new();
     let mut waiting = Vec::new();
-    for (info, video) in videos {
+    for (info, parts, videos) in found {
         // The team asked about is always team 1.
         let ours = if info.team2 == Some(team.id) {
             [2, 1]
         } else {
             [1, 2]
         };
-        let seen = seen(library, video.id, ours)?;
-        let opponent = team_names(library, video.id)?[usize::from(ours[0] == 1)].clone();
+        let seen = parts.iter().map(|p| seen(library, p.video, group::pair(ours, p.turned))).collect::<Result<Vec<_>>>()?;
+        // Nothing for a side nobody has named: "Team 2" in one match isn't the
+        // "Team 2" of another, and the two would be counted as one opponent.
+        let opponent = match if ours[0] == 1 { info.team2 } else { info.team1 } {
+            Some(_) => team_names(library, info.video)?[usize::from(ours[0] == 1)].clone(),
+            None => String::new(),
+        };
         // Everything a count depends on. Names and rosters are in `seen`.
         let key = format!(
-            "{} {} {} {} {} {opponent} {:?}",
-            video.id,
-            library.game_version(video.id),
-            library.identity_version(video.id),
+            "{} {} {} {opponent} {:?} {:?}",
             info.practice,
             info.date,
+            team.name,
+            parts
+                .iter()
+                .map(|p| (p, library.game_version(p.video), library.identity_version(p.video)))
+                .collect::<Vec<_>>(),
             seen.iter()
-                .map(|s| (s.local, &s.member))
+                .map(|s| s.iter().map(|s| (s.local, &s.member)).collect::<Vec<_>>())
                 .collect::<Vec<_>>()
         );
+        // Videos of it that can't be counted yet leave the rest to count.
+        waiting.extend(videos.iter().filter(|v| library.game_version(v.id) == 0).map(|v| v.name.clone()));
         let counted = match cache.0.get(&key) {
             Some(counted) => counted.clone(),
             None => {
-                let Some(counted) = count(library, &info, &video, ours, &seen, &opponent)? else {
-                    waiting.push(video.name);
+                let scored = group::count(library, &parts)?;
+                let Some(counted) = count(library, &info, &videos, &scored, ours, &seen, [&team.name, &opponent])? else {
+                    waiting.extend(videos.into_iter().map(|v| v.name));
                     continue;
                 };
                 let counted = Arc::new(counted);
@@ -291,6 +365,20 @@ pub fn season(
                 counted
             }
         };
+        matches.push(((info.date, videos[0].added_ms), counted));
+    }
+    waiting.sort();
+    waiting.dedup();
+    Ok(Gathered { matches, waiting, seasons })
+}
+
+/// Adds matches up, in the order given.
+pub(crate) fn together<'a>(counted: impl Iterator<Item = &'a Counted>) -> (Report, Vec<Trend>, Record) {
+    let mut all = Record::default();
+    let mut loads = HashMap::new();
+    let mut stands = Vec::new();
+    let mut matches = Vec::new();
+    for counted in counted {
         matches.extend(counted.trend.clone());
         stands.extend(counted.stands.iter().cloned());
         for (key, lines) in &counted.loads {
@@ -305,16 +393,7 @@ pub fn season(
     out.defence = stands;
     // A score line runs through one match, not through many.
     out.points.clear();
-    Ok((
-        Season {
-            team,
-            report: out,
-            matches,
-            waiting,
-            seasons,
-        },
-        all,
-    ))
+    (out, matches, all)
 }
 
 /// What a team should work on and the order it should serve in, from the
@@ -349,146 +428,52 @@ pub fn coach(
     Ok(vball_stats::coach::coach(&record, &found.report, &squad, choices, matches))
 }
 
-/// How a person looked and played in a video.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default)]
-pub struct Profile {
-    /// Standing height estimated from the picture, in metres.
-    pub height_m: Option<f32>,
-    /// Shares of their touches: serve, receive, set, attack, block, dig.
-    pub shares: [f32; 6],
-    pub touches: u32,
+/// The colours each side wore.
+type Kits = [Option<Vec<u8>>; 2];
+
+/// The colours a side wore, averaged over its players. Working it out reads the
+/// whole video's tracks and it is asked for often, so it is kept until people
+/// are told apart again.
+pub(crate) fn kit(library: &Library, id: i64, side: u8) -> Result<Option<Vec<u8>>> {
+    static KEPT: LazyLock<Mutex<HashMap<(PathBuf, i64), (u64, Kits)>>> = LazyLock::new(Mutex::default);
+    let version = library.identity_version(id);
+    let mut kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let key = (library.dir().to_path_buf(), id);
+    if kept.get(&key).is_none_or(|k| k.0 != version) {
+        kept.insert(key.clone(), (version, kits(library, id)?));
+    }
+    Ok(kept[&key].1[usize::from(side) - 1].clone())
 }
 
-/// Touches it takes before what someone does says anything about who they are.
-const ENOUGH_TOUCHES: u32 = 8;
-
-/// The height at which a point over `floor` shows at `row` of the picture.
-fn height_at(camera: &Camera, floor: [f32; 2], row: f64) -> Option<f32> {
-    let row_at = |z: f64| {
-        camera
-            .project([f64::from(floor[0]), f64::from(floor[1]), z])
-            .map(|p| p[1])
-    };
-    let (mut low, mut high) = (0.5, 3.0);
-    if row_at(low)? < row || row_at(high)? > row {
-        return None;
-    }
-    for _ in 0..24 {
-        let middle = (low + high) / 2.0;
-        if row_at(middle)? > row {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    Some(low as f32)
-}
-
-/// Everyone playing in a video, by their number there.
-pub fn profiles(library: &Library, id: i64) -> Result<BTreeMap<u16, Profile>> {
-    let mut heights: BTreeMap<u16, Vec<f32>> = BTreeMap::new();
-    if let Some(camera) = camera(library, id)? {
-        for p in players(library, id, &camera)? {
-            let on_court = (0.0..=9.0).contains(&p.at[0]) && (0.0..=18.0).contains(&p.at[1]);
-            // A box cut off by the edge of the picture says nothing of height.
-            if p.person == 0 || !on_court || p.bbox[1] < 0.01 || p.bbox[3] > 0.99 {
-                continue;
-            }
-            if let Some(h) = height_at(&camera, p.at, f64::from(p.bbox[1]) * camera.height) {
-                heights.entry(p.person).or_default().push(h);
-            }
-        }
-    }
-    let mut out: BTreeMap<u16, Profile> = BTreeMap::new();
-    for (person, mut seen) in heights {
-        seen.sort_by(f32::total_cmp);
-        // Above the middle: people crouch more than they jump.
-        out.entry(person).or_default().height_m = Some(seen[seen.len() * 3 / 4]);
-    }
-    if let Some(game) = events::saved(library, id)? {
-        for touch in game
-            .rallies
-            .iter()
-            .filter(|r| !r.void)
-            .flat_map(|r| &r.touches)
-        {
-            let slot = match touch.action {
-                Action::Serve => 0,
-                Action::Reception => 1,
-                Action::Set => 2,
-                Action::Attack => 3,
-                Action::Block => 4,
-                Action::Dig => 5,
-                _ => continue,
-            };
-            if touch.person != 0 {
-                let p = out.entry(touch.person).or_default();
-                p.shares[slot] += 1.0;
-                p.touches += 1;
-            }
-        }
-    }
-    for p in out.values_mut() {
-        if p.touches > 0 {
-            p.shares = p.shares.map(|n| n / p.touches as f32);
-        }
-    }
-    Ok(out)
-}
-
-/// How unlike two sightings of a player are: under 1 is a close match. `None`
-/// if there is nothing to compare.
-fn unlike(a: &Profile, b: &Profile) -> Option<f32> {
-    let height = a
-        .height_m
-        .zip(b.height_m)
-        .map(|(x, y)| (x - y).abs() / 0.07);
-    let role = (a.touches >= ENOUGH_TOUCHES && b.touches >= ENOUGH_TOUCHES).then(|| {
-        1.5 * a
-            .shares
-            .iter()
-            .zip(b.shares)
-            .map(|(x, y)| (x - y).abs())
-            .sum::<f32>()
-    });
-    match (height, role) {
-        (Some(h), Some(r)) => Some((h + r) / 1.6),
-        // One clue alone is weaker than two.
-        (Some(h), None) => Some(h + 0.4),
-        (None, Some(r)) => Some(r + 0.4),
-        (None, None) => None,
-    }
-}
-
-/// The colours a side wore, averaged over its players.
-fn kit(library: &Library, id: i64, side: u8) -> Result<Option<Vec<u8>>> {
+fn kits(library: &Library, id: i64) -> Result<Kits> {
     let Some(saved) = summary(library, id)? else {
-        return Ok(None);
+        return Ok([None, None]);
     };
-    let team: HashSet<u16> = saved
+    let sides: HashMap<u16, usize> = saved
         .people
         .iter()
-        .filter(|p| p.player && p.team == side)
-        .map(|p| p.id)
+        .filter(|p| p.player && (1..=2).contains(&p.team))
+        .map(|p| (p.id, usize::from(p.team) - 1))
         .collect();
-    let mut sum = [0u64; LOOK];
-    let mut n = 0;
+    let mut sum = [[0u64; LOOK]; 2];
+    let mut n = [0u64; 2];
     for segment in library.segments(id)? {
         let tracks = library.read_segment(id, segment.n)?;
         let who = library.identity_segment(id, segment.n)?;
         for (p, &(person, sure)) in tracks.people.iter().zip(&who) {
-            if sure >= 50 && team.contains(&person) && p.look.iter().any(|&v| v > 0) {
-                for (total, &v) in sum.iter_mut().zip(&p.look) {
+            let Some(&side) = sides.get(&person) else { continue };
+            if sure >= 50 && p.look.iter().any(|&v| v > 0) {
+                for (total, &v) in sum[side].iter_mut().zip(&p.look) {
                     *total += u64::from(v);
                 }
-                n += 1;
+                n[side] += 1;
             }
         }
     }
-    Ok((n > 0).then(|| sum.iter().map(|&t| (t / n) as u8).collect()))
+    Ok([0, 1].map(|s| (n[s] > 0).then(|| sum[s].iter().map(|&t| (t / n[s]) as u8).collect())))
 }
 
-fn alike(a: &[u8], b: &[u8]) -> f32 {
+pub(crate) fn alike(a: &[u8], b: &[u8]) -> f32 {
     let (mut shared, mut either) = (0u32, 0u32);
     for (&x, &y) in a.iter().zip(b) {
         shared += u32::from(x.min(y));
@@ -518,6 +503,47 @@ fn team_like(library: &Library, id: i64, side: u8) -> Result<Option<i64>> {
     }))
 }
 
+/// Sides nobody has said anything about that are ignored: one whose team isn't
+/// known, by name or by its colours, while the other's is. With neither known
+/// both count, or a first match would have no players in it at all. `named` says
+/// which sides have a name, and `teams` which of the library's teams they are.
+/// A side left without a name beside one that has it isn't guessed at, as in
+/// `suggest`.
+fn unknown(library: &Library, id: i64, teams: [Option<i64>; 2], named: [bool; 2]) -> Result<[bool; 2]> {
+    let mut like = teams;
+    let saved = library.match_saved(id)?;
+    for side in 0..2 {
+        if !named[side] && !(saved && named[1 - side]) {
+            // The same colours can't be both sides.
+            like[side] = team_like(library, id, side as u8 + 1)?.filter(|t| like[1 - side] != Some(*t));
+        }
+    }
+    let known = [named[0] || like[0].is_some(), named[1] || like[1].is_some()];
+    Ok([!known[0] && known[1], !known[1] && known[0]])
+}
+
+/// Sides whose players aren't of interest: as was said of this video or of the
+/// team, and otherwise a side whose team isn't known.
+pub fn ignored(library: &Library, id: i64) -> Result<[bool; 2]> {
+    let info = library.match_info(id)?;
+    let teams = [info.team1, info.team2];
+    ignored_as(library, id, teams, teams.map(|t| t.is_some()))
+}
+
+/// As `ignored`, if these were the video's teams.
+fn ignored_as(library: &Library, id: i64, teams: [Option<i64>; 2], named: [bool; 2]) -> Result<[bool; 2]> {
+    let mut out = [false; 2];
+    let usual = unknown(library, id, teams, named)?;
+    for side in 0..2 {
+        out[side] = library.side_choice(id, side)?.unwrap_or(usual[side])
+            || match teams[side] {
+                Some(team) => library.team_ignored(team)?,
+                None => false,
+            };
+    }
+    Ok(out)
+}
+
 /// A guess at who a person is.
 #[derive(Serialize, TS, Clone, Debug)]
 pub struct Guess {
@@ -538,10 +564,11 @@ pub struct Suggestions {
     pub ignored: [bool; 2],
 }
 
-pub fn suggest(library: &Library, id: i64, chosen: [Option<String>; 2]) -> Result<Suggestions> {
+/// Which of the library's teams a video's sides are, as chosen, saved or known
+/// by their colours.
+fn teams_of(library: &Library, id: i64, chosen: &[Option<String>; 2]) -> Result<[Option<i64>; 2]> {
     let info = library.match_info(id)?;
     let teams = library.teams()?;
-    let mut out = Suggestions::default();
     let mut ids = [None::<i64>; 2];
     for side in 0..2 {
         ids[side] = match &chosen[side] {
@@ -558,6 +585,19 @@ pub fn suggest(library: &Library, id: i64, chosen: [Option<String>; 2]) -> Resul
     if ids[0].is_some() && ids[0] == ids[1] && chosen[1].is_none() {
         ids[1] = None;
     }
+    Ok(ids)
+}
+
+/// Which of the library's teams a video's sides are, as saved or as guessed.
+pub(crate) fn known_teams(library: &Library, id: i64) -> Result<[Option<i64>; 2]> {
+    teams_of(library, id, &[None, None])
+}
+
+pub fn suggest(library: &Library, id: i64, chosen: [Option<String>; 2]) -> Result<Suggestions> {
+    let info = library.match_info(id)?;
+    let teams = library.teams()?;
+    let mut out = Suggestions::default();
+    let ids = teams_of(library, id, &chosen)?;
     for side in 0..2 {
         out.teams[side] = chosen[side].clone().unwrap_or_else(|| {
             teams
@@ -566,98 +606,199 @@ pub fn suggest(library: &Library, id: i64, chosen: [Option<String>; 2]) -> Resul
                 .map_or_else(String::new, |t| t.name.clone())
         });
     }
+    let named = [0, 1].map(|s| ids[s].is_some() || chosen[s].as_deref().is_some_and(|n| !n.trim().is_empty()));
+    out.ignored = ignored_as(library, id, ids, named)?;
+    // Giving an ignored side a name that is new doesn't bring it back.
+    let now = ignored(library, id)?;
     for side in 0..2 {
-        out.ignored[side] = library.side_ignored(id, side)?
-            || match ids[side] {
-                Some(team) => library.team_ignored(team)?,
-                None => false,
-            };
+        let nameless = [info.team1, info.team2][side].is_none();
+        out.ignored[side] |= named[side] && ids[side].is_none() && nameless && now[side];
     }
     // People are guessed at from what the analysis saw of each, under its own
     // numbering of them, so not for another version's people.
-    if !crate::versions::people_are_own(library, id)? {
+    if !crate::versions::is_own(library, id, "people")? {
         return Ok(out);
     }
     let Some(saved) = summary(library, id)? else {
         return Ok(out);
     };
-    let here = profiles(library, id)?;
+    let here = recognise::looks(library, id)?;
+    if here.is_empty() {
+        return Ok(out);
+    }
+    let known = known_people(library, Some(id))?;
+    let used = |name: &str| saved.people.iter().any(|p| p.name.as_deref().is_some_and(|n| same(n, name)));
     for (side, team) in ids.iter().enumerate() {
         let Some(team) = *team else { continue };
         if out.ignored[side] {
             continue;
         }
-        let roster = library.roster(team)?;
-        let past = library.profiles(team)?;
-        let taken: Vec<&str> = saved
-            .people
-            .iter()
-            .filter(|p| usize::from(p.team) == side + 1)
-            .filter_map(|p| p.name.as_deref())
-            .collect();
-        let mut pairs: Vec<(f32, u16, String)> = Vec::new();
-        for person in saved
+        let waiting: Vec<(u16, &Looks)> = saved
             .people
             .iter()
             .filter(|p| p.player && usize::from(p.team) == side + 1 && p.name.is_none())
-        {
-            let Some(mine) = here.get(&person.id) else {
-                continue;
-            };
-            let mut names: HashSet<String> = HashSet::new();
-            for entry in &roster {
-                if !names.insert(entry.name.to_lowercase())
-                    || taken.iter().any(|t| same(t, &entry.name))
-                {
-                    continue;
-                }
-                let key = key_of(&roster, &entry.name);
-                let best = past
-                    .iter()
-                    .filter(|(video, player, _)| *video != id && Some(*player as u32) == key)
-                    .filter_map(|(_, _, json)| serde_json::from_str::<Profile>(json).ok())
-                    .filter_map(|then| unlike(mine, &then))
-                    .min_by(f32::total_cmp)
-                    .or_else(|| {
-                        let listed = Profile {
-                            height_m: entry.height_cm.map(|cm| cm as f32 / 100.0),
-                            ..Profile::default()
-                        };
-                        unlike(mine, &listed)
-                    });
-                if let Some(how) = best {
-                    pairs.push((how, person.id, entry.name.clone()));
-                }
-            }
-        }
-        out.guesses.extend(assign(pairs));
+            .filter_map(|p| Some((p.id, here.get(&p.id)?)))
+            .collect();
+        // Everyone is in a match once, so a name that is taken goes to nobody else.
+        let known: Vec<&Known> = known.iter().filter(|k| !used(&k.name)).collect();
+        let roster: Vec<String> = library.roster(team)?.into_iter().map(|p| p.name).filter(|n| !used(n)).collect();
+        out.guesses.extend(guess(&waiting, &roster, team, &known));
     }
     Ok(out)
 }
 
-/// Pairs people with names, closest first, each used once. A guess is sure if
-/// it is close and nothing else comes near it.
-fn assign(mut pairs: Vec<(f32, u16, String)>) -> Vec<Guess> {
-    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut people = HashSet::new();
-    let mut names = HashSet::new();
+/// Someone named in a match, and how they looked in it.
+struct Known {
+    video: i64,
+    team: i64,
+    name: String,
+    looks: Looks,
+}
+
+/// Everyone named in any match but one. Read afresh each time, so that every
+/// name given or put right counts at once.
+fn known_people(library: &Library, but: Option<i64>) -> Result<Vec<Known>> {
     let mut out = Vec::new();
-    for (how, person, name) in &pairs {
-        if *how > 2.0 || people.contains(person) || names.contains(name) {
+    for entry in library.list()? {
+        let video = entry.video.id;
+        if Some(video) == but {
             continue;
         }
-        let clear = pairs.iter().all(|(other, p, n)| {
-            (p == person && n == name) || (p != person && n != name) || *other > how + 0.5
-        });
-        people.insert(*person);
-        names.insert(name.clone());
-        out.push(Guess {
-            person: *person,
-            name: name.clone(),
-            sure: clear && *how < 1.0,
-        });
+        let info = library.match_info(video)?;
+        let Some(saved) = summary(library, video)?.filter(|_| info.team1.or(info.team2).is_some()) else {
+            continue;
+        };
+        let mut looks = recognise::looks(library, video)?;
+        for person in saved.people.into_iter().filter(|p| p.player) {
+            let team = match person.team {
+                1 => info.team1,
+                2 => info.team2,
+                _ => None,
+            };
+            if let (Some(team), Some(name), Some(looks)) = (team, person.name, looks.remove(&person.id)) {
+                out.push(Known { video, team, name, looks });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Faces of different people are about this alike, and of the same about 0.79.
+const FACE_APART: f32 = 0.55;
+/// The same for bodies in one team's clothes, which say less.
+const BODY_APART: f32 = 0.75;
+const BODY_COUNTS: f32 = 0.6;
+/// Pictures of a face before it says half of what many would.
+const FACES_HALF: f32 = 3.0;
+/// A guess is sure when it scores this, which strangers seldom do, and is this
+/// far clear of any other. Measured: see RESULTS.md.
+const SURE: f32 = 0.20;
+const CLEAR: f32 = 0.04;
+
+/// How much someone looks like a person was in other matches: above 0 is more
+/// like than not. Clothes only say anything within one team.
+fn likeness(mine: &Looks, team: i64, then: &[&Known]) -> Option<f32> {
+    let (mut faces, mut weight, mut most) = (0.0, 0.0, 0f32);
+    let mut bodies = Vec::new();
+    for k in then {
+        if let (Some(a), Some(b)) = (&mine.face, &k.looks.face) {
+            let n = mine.faces.min(k.looks.faces) as f32;
+            let w = n / (n + FACES_HALF);
+            faces += w * (vball_vision::face::alike(a, b) - FACE_APART);
+            weight += w;
+            most = most.max(w);
+        }
+        if let (true, Some(a), Some(b)) = (k.team == team, &mine.body, &k.looks.body) {
+            bodies.push(BODY_COUNTS * (vball_vision::face::alike(a, b) - BODY_APART));
+        }
+    }
+    if weight == 0.0 && bodies.is_empty() {
+        return None;
+    }
+    let face = if weight > 0.0 { most * faces / weight } else { 0.0 };
+    Some(face + bodies.iter().sum::<f32>() / bodies.len().max(1) as f32)
+}
+
+/// Who each of these people most likely is, no name twice, so that they fit best
+/// taken together. Names come from the team's roster, and from another team only
+/// when that is all but certain.
+fn guess(people: &[(u16, &Looks)], roster: &[String], team: i64, known: &[&Known]) -> Vec<Guess> {
+    let mut names: Vec<(&str, bool)> = Vec::new();
+    for (name, listed) in roster.iter().map(|n| (n, true)).chain(known.iter().map(|k| (&k.name, false))) {
+        if !names.iter().any(|(n, _)| same(n, name)) {
+            names.push((name, listed));
+        }
+    }
+    let table: Vec<Vec<Option<f32>>> = people
+        .iter()
+        .map(|(_, looks)| {
+            names
+                .iter()
+                .map(|&(name, listed)| {
+                    let then: Vec<&Known> = known.iter().copied().filter(|k| same(&k.name, name)).collect();
+                    likeness(looks, team, &then).filter(|&how| listed || how > SURE)
+                })
+                .collect()
+        })
+        .collect();
+    // Any guess is worth more than none, and a likelier one more than that.
+    let worth: Vec<Vec<i64>> =
+        table.iter().map(|row| row.iter().map(|how| how.map_or(0, |h| ((h + 4.0) * 1e6) as i64)).collect()).collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (i, chosen) in vball_identity::score::assign(&worth).into_iter().enumerate() {
+        let Some((j, how)) = chosen.and_then(|j| Some((j, table[i][j]?))) else {
+            continue;
+        };
+        let across = (0..names.len()).filter(|&n| n != j).filter_map(|n| table[i][n]);
+        let down = (0..people.len()).filter(|&p| p != i).filter_map(|p| table[p][j]);
+        let next = across.chain(down).fold(f32::NEG_INFINITY, f32::max);
+        out.push(Guess { person: people[i].0, name: names[j].0.to_string(), sure: how > SURE && how - next > CLEAR });
     }
     out
+}
+
+/// How well one match's players are guessed from the others.
+#[derive(Clone, Debug)]
+pub struct Checked {
+    pub video: String,
+    pub team: String,
+    /// Players named, each with the guess at them, if there was one.
+    pub players: Vec<(String, Option<Guess>)>,
+}
+
+/// Guesses at everyone who has been named, as if their match hadn't been, from
+/// up to `most` other matches, to be held against the names.
+pub fn check(library: &Library, most: usize) -> Result<Vec<Checked>> {
+    let teams = library.teams()?;
+    let all = known_people(library, None)?;
+    let mut sides: Vec<(i64, i64)> = all.iter().map(|k| (k.video, k.team)).collect();
+    sides.sort_unstable();
+    sides.dedup();
+    let mut out = Vec::new();
+    for (video, team) in sides {
+        let mine: Vec<&Known> = all.iter().filter(|k| (k.video, k.team) == (video, team)).collect();
+        let mut others: Vec<i64> = all.iter().filter(|k| k.video != video && k.team == team).map(|k| k.video).collect();
+        others.dedup();
+        others.truncate(most);
+        let known: Vec<&Known> = all.iter().filter(|k| others.contains(&k.video)).collect();
+        // Numbered by their place in `mine`.
+        let people: Vec<(u16, &Looks)> = mine.iter().enumerate().map(|(i, k)| (i as u16, &k.looks)).collect();
+        let roster: Vec<String> = library.roster(team)?.into_iter().map(|p| p.name).collect();
+        let guesses = guess(&people, &roster, team, &known);
+        out.push(Checked {
+            video: library.get(video)?.video.name,
+            team: teams.iter().find(|t| t.id == team).map_or_else(String::new, |t| t.name.clone()),
+            players: mine
+                .iter()
+                .enumerate()
+                .map(|(i, k)| (k.name.clone(), guesses.iter().find(|g| usize::from(g.person) == i).cloned()))
+                .collect(),
+        });
+    }
+    Ok(out)
 }
 
 /// One person's name, as the user has settled it.
@@ -685,7 +826,17 @@ pub fn name_players(
     }
     [info.team1, info.team2] = side_team;
     library.save_match_info(&info)?;
-    library.save_ignored(id, side_team, info.ignored)?;
+    // What would be so anyway isn't kept as something the user said, so that it
+    // still follows from which teams are known.
+    let usual = unknown(library, id, side_team, side_team.map(|t| t.is_some()))?;
+    let mut said = [None; 2];
+    for side in 0..2 {
+        if side_team[side].is_some() || info.ignored[side] != usual[side] || library.side_choice(id, side)?.is_some() {
+            said[side] = Some(info.ignored[side]);
+        }
+    }
+    library.save_ignored(id, side_team, said)?;
+    group::settle(library, id)?;
     // Only what changed from what was on screen, so that nothing is worked out
     // again for nothing, and names that weren't shown are left alone.
     let shown = crate::identify::active_summary(library, id)?.map(|s| s.people).unwrap_or_default();
@@ -704,19 +855,29 @@ pub fn name_players(
         crate::versions::say_about(library, id, person, Some(&named.name), None, None)?;
     }
     events::work_out(library, id)?;
-    learn(library, id)
+    // The other videos of the match show the same teams.
+    for part in library.parts(id)? {
+        learn(library, part.video)?;
+    }
+    // Naming a team or ignoring one changes whose measurements may be kept, and
+    // a team is ignored in every match it is in.
+    for video in library.list()? {
+        let other = library.match_info(video.video.id)?;
+        let shares = [other.team1, other.team2].into_iter().flatten().any(|t| side_team.contains(&Some(t)));
+        if video.video.id == id || shares {
+            recognise::tidy(library, video.video.id)?;
+        }
+    }
+    Ok(())
 }
 
-/// Adds named players to the rosters, and remembers how they and their teams
-/// looked in this video.
+/// Adds named players to the rosters, and remembers what their teams wore in
+/// this video. How the players themselves look is measured by `recognise`.
 pub fn learn(library: &Library, id: i64) -> Result<()> {
     let info = library.match_info(id)?;
     let Some(saved) = crate::identify::active_summary(library, id)? else {
         return Ok(());
     };
-    // How people looked is only known for the analysis's own numbering of them.
-    let ours = crate::versions::people_are_own(library, id)?;
-    let here = if ours { profiles(library, id)? } else { Default::default() };
     for (side, team) in [info.team1, info.team2].into_iter().enumerate() {
         let Some(team) = team else { continue };
         if let Some(look) = kit(library, id, side as u8 + 1)? {
@@ -739,11 +900,6 @@ pub fn learn(library: &Library, id: i64) -> Result<()> {
                     name: name.clone(),
                     ..RosterEntry::default()
                 })?;
-            }
-            if let (Some(key), Some(profile)) =
-                (key_of(&library.roster(team)?, name), here.get(&person.id))
-            {
-                library.save_profile(id, i64::from(key), &serde_json::to_string(profile)?)?;
             }
         }
     }
@@ -780,7 +936,8 @@ fn cells(line: &str, separator: char) -> Vec<String> {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         let last = out.last_mut().expect("never empty");
-        if c == '"' {
+        // One further in is an inch mark, as in 5'10".
+        if c == '"' && (quoted || last.is_empty()) {
             if quoted && chars.peek() == Some(&'"') {
                 last.push('"');
                 chars.next();
@@ -800,8 +957,17 @@ const COLUMNS: [&str; 7] = [
     "name", "number", "position", "height", "reach", "libero", "captain",
 ];
 
-/// A height written in centimetres or metres.
+/// A height written in centimetres, metres, or feet and inches such as 5'10".
 fn centimetres(text: &str) -> Option<u32> {
+    let text = text.trim().to_lowercase();
+    let feet = text.split_once('\'').or_else(|| text.split_once('\u{2019}')).or_else(|| text.split_once("ft"));
+    if let Some((feet, inches)) = feet {
+        let feet: f32 = feet.trim().parse().ok()?;
+        let inches = inches.trim_end_matches(['"', '\'', '\u{201d}', 'i', 'n', '.', ' ']).trim_start_matches(['.', ' ']);
+        let inches: f32 = if inches.is_empty() { 0.0 } else { inches.parse().ok()? };
+        let cm = (feet * 12.0 + inches) * 2.54;
+        return ((0.0..12.0).contains(&inches) && (80.0..=380.0).contains(&cm)).then(|| cm.round() as u32);
+    }
     let value: f32 = text
         .trim_end_matches(['c', 'm', ' '])
         .replace(',', ".")
@@ -866,12 +1032,18 @@ pub fn parse_roster(text: &str, team: i64, season: &str) -> Result<Vec<RosterEnt
 mod tests {
     use super::*;
 
-    fn profile(height: f32, shares: [f32; 6]) -> Profile {
-        Profile {
-            height_m: Some(height),
-            shares,
-            touches: 20,
-        }
+    /// Someone whose face and body point along `face` and `body`, a little off.
+    fn looks(face: usize, faces: usize, body: usize) -> Looks {
+        let along = |n: usize, k: usize| {
+            let mut v = vec![0.5 / (n as f32).sqrt(); n];
+            v[k] = 1.0;
+            vball_vision::face::unit(v).unwrap()
+        };
+        Looks { face: (faces > 0).then(|| along(16, face)), faces, body: Some(along(16, body)) }
+    }
+
+    fn known(video: i64, team: i64, name: &str, looks: Looks) -> Known {
+        Known { video, team, name: name.into(), looks }
     }
 
     #[test]
@@ -894,28 +1066,88 @@ mod tests {
         let got = parse_roster(pasted, 1, "").unwrap();
         assert_eq!(got[0].position, "setter");
         assert_eq!((got.len(), got[1].height_cm), (2, None));
+        let feet = "name,height,reach,libero\nAna,5'10\",7 ft 8 in,yes\nBo,\"6'1\"\"\",7',\nCy,5'14\",,";
+        let got: Vec<_> = parse_roster(feet, 1, "").unwrap().iter().map(|p| (p.height_cm, p.reach_cm, p.libero)).collect();
+        assert_eq!(got, [(Some(178), Some(234), true), (Some(185), Some(213), false), (None, None, false)]);
     }
 
     #[test]
-    fn guesses_pair_the_closest_first_and_say_when_unsure() {
-        let setter = [0.2, 0.0, 0.7, 0.0, 0.0, 0.1];
-        let hitter = [0.2, 0.2, 0.0, 0.5, 0.1, 0.0];
-        let a = profile(1.80, setter);
-        let b = profile(1.92, hitter);
-        assert!(unlike(&a, &profile(1.81, setter)).unwrap() < 0.3);
-        assert!(unlike(&a, &b).unwrap() > 1.0);
-        assert!(unlike(&Profile::default(), &a).is_none());
-        let pairs = vec![
-            (0.1, 1, "Ana".into()),
-            (1.8, 1, "Bo".into()),
-            (0.2, 2, "Bo".into()),
-            (0.6, 3, "Cy".into()),
-            (0.7, 3, "Di".into()),
-        ];
-        let got = assign(pairs);
-        assert_eq!(got.len(), 3);
-        assert!(got[0].sure && got[1].sure);
-        // Two names fit the third about equally.
-        assert!(!got[2].sure && got[2].name == "Cy");
+    fn a_team_that_is_not_known_is_ignored_until_told_otherwise() {
+        let dir = std::env::temp_dir().join(format!("vball-ignored-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut lib = Library::open(&dir).unwrap();
+        let video = vball_store::NewVideo { width: 1920, height: 1080, fps: 30.0, duration_s: 20.0, start_s: 0.0 };
+        let id = lib.add(std::path::Path::new("a.mp4"), &video).unwrap();
+        let other = lib.add(std::path::Path::new("b.mp4"), &video).unwrap();
+        // As the Teams panel does it: what is ignored under the new names is saved with them.
+        let name = |lib: &mut Library, id: i64, names: [&str; 2]| {
+            let mut info = lib.match_info(id).unwrap();
+            info.ignored = suggest(lib, id, names.map(|n| Some(n.to_string()))).unwrap().ignored;
+            name_players(lib, &info, names.map(String::from), &[]).unwrap();
+            ignored(lib, id).unwrap()
+        };
+        let tick = |lib: &mut Library, id: i64, on: [bool; 2]| {
+            let info = MatchInfo { ignored: on, ..lib.match_info(id).unwrap() };
+            let names = [info.team1, info.team2].map(|t| lib.teams().unwrap().into_iter().find(|x| Some(x.id) == t).map_or(String::new(), |x| x.name));
+            name_players(lib, &info, names, &[]).unwrap();
+            ignored(lib, id).unwrap()
+        };
+        // With neither known, both count.
+        assert_eq!(ignored(&lib, id).unwrap(), [false, false]);
+        assert_eq!(name(&mut lib, id, ["Hawks", ""]), [false, true]);
+        assert_eq!(lib.side_choice(id, 1).unwrap(), None);
+        // Unticked, it stays so.
+        assert_eq!(tick(&mut lib, id, [false, false]), [false, false]);
+        assert_eq!(name(&mut lib, id, ["Hawks", ""]), [false, false]);
+        assert_eq!(tick(&mut lib, id, [false, true]), [false, true]);
+        // A new name keeps it ignored, there and in other videos.
+        assert_eq!(name(&mut lib, id, ["Hawks", "Owls"]), [false, true]);
+        assert_eq!(name(&mut lib, other, ["Owls", "Hawks"]), [true, false]);
+        // A team that counts elsewhere counts once a side is named as it.
+        assert_eq!(tick(&mut lib, id, [false, false]), [false, false]);
+        assert_eq!(name(&mut lib, other, ["Owls", ""]), [false, true]);
+        assert_eq!(name(&mut lib, other, ["Owls", "Hawks"]), [false, false]);
+        drop(lib);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn once_a_name_is_taken_the_next_best_guess_takes_its_place() {
+        let past = [known(1, 7, "Ana", looks(1, 20, 1)), known(1, 7, "Bo", looks(2, 20, 2)), known(2, 7, "Ana", looks(1, 20, 1))];
+        let roster = ["Ana".to_string(), "Bo".into(), "Cy".into()];
+        let (ana, bo) = (looks(1, 20, 1), looks(2, 20, 2));
+        let all: Vec<&Known> = past.iter().collect();
+        let got = guess(&[(4, &ana), (5, &bo)], &roster, 7, &all);
+        assert_eq!(got.iter().map(|g| (g.person, g.name.as_str(), g.sure)).collect::<Vec<_>>(), [(4, "Ana", true), (5, "Bo", true)]);
+        // Two cards that look like Ana: only one gets the name, and it isn't sure.
+        let again = looks(1, 20, 1);
+        let got = guess(&[(4, &ana), (5, &bo), (6, &again)], &roster, 7, &all);
+        assert_eq!(got.iter().filter(|g| g.name == "Ana").count(), 1);
+        assert!(got.iter().all(|g| g.name != "Ana" || !g.sure));
+        // Ana named: the other card is guessed as whoever is left, unsurely.
+        let left: Vec<&Known> = past.iter().filter(|k| k.name != "Ana").collect();
+        let got = guess(&[(6, &again)], &roster[1..], 7, &left);
+        assert_eq!((got[0].name.as_str(), got[0].sure), ("Bo", false));
+        // Nobody has seen Cy, so nobody is guessed to be them.
+        assert!(guess(&[(6, &again)], &roster[2..], 7, &[]).is_empty());
+    }
+
+    #[test]
+    fn clothes_count_within_a_team_and_faces_across_teams() {
+        let past = [known(1, 7, "Ana", looks(1, 20, 1)), known(1, 7, "Bo", looks(2, 20, 2))];
+        let all: Vec<&Known> = past.iter().collect();
+        let roster = ["Ana".to_string(), "Bo".into()];
+        // No face to be seen: the clothes say who.
+        let faceless = looks(1, 0, 2);
+        assert_eq!(guess(&[(3, &faceless)], &roster, 7, &all)[0].name, "Bo");
+        // In another team's clothes that would say nothing.
+        assert!(guess(&[(3, &faceless)], &roster, 8, &all).is_empty());
+        // Someone known elsewhere is found by face without being on the roster.
+        let ana = looks(1, 20, 9);
+        let got = guess(&[(3, &ana)], &[], 8, &all);
+        assert_eq!((got.len(), got[0].name.as_str()), (1, "Ana"));
+        // A stranger is nobody from elsewhere.
+        let stranger = looks(5, 20, 5);
+        assert!(guess(&[(3, &stranger)], &[], 8, &all).is_empty());
     }
 }

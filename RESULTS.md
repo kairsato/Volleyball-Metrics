@@ -504,10 +504,13 @@ rally finder taught on games 2 and 3 only, one hall.
 | Game 4 | H1, end | hall learned; looked at while choosing | 38 | 0.909 | 0.897 | 0.921 | 0.933 |
 | Game 5 | H2, end | hall learned; looked at while choosing | 36 | 0.845 | 0.857 | 0.833 | 0.765 |
 | Game 1 | H3, side | never used | 115 | 0.730 | 0.690 | 0.774 | 0.606 |
-| 16 September | H4, side | never used | 178 | 0.613 | 0.676 | 0.562 | 0.638 |
+| 16 September* | H4, side | never used | 178 | 0.613 | 0.676 | 0.562 | 0.638 |
 
-**In a hall it has not learned, expect roughly 0.6 to 0.8.** The two cleanest figures are 0.730 and
-0.613, both from side-on cameras. A marked rally can begin up to about 3 s before the serve.
+\* **Corrected 2026-12-23:** the 178 rallies of the 16 September video were not marked by hand. An older
+model made them, and they include the warm-up and breaks, so its row says little about accuracy.
+
+**In a hall it has not learned, expect roughly 0.6 to 0.8.** The one clean figure is 0.730, from a
+side-on camera. A marked rally can begin up to about 3 s before the serve.
 
 Reproduce: `vball rallies <id> --courts <courts file>`.
 
@@ -734,3 +737,204 @@ over-counted. **One match, far too few rallies for an accuracy figure.**
 - **In or out is not judged.** One camera gives no reliable landing point.
 - **Sound doesn't help on this match.** Only 2 of 34 rally ends had a whistle-like tone near them.
 - **Not tried:** reading the signals of the person at the net post who points to the winning side.
+
+## Warm-up, breaks and after the match (measured, 2026-12-23, again with the whistle 2026-12-24)
+
+`vball periods` on 15 recordings, against what Claude saw by watching them, **not checked by you**.
+
+| What | Without the whistle | With it |
+| --- | --- | --- |
+| Real rallies left out by mistake | 0 of 982 | 0 of 1,011 |
+| False rallies outside play, still counted | 13 of 94 | 11 of 65 |
+
+- **The 11 left**: 1 in 1.mp4 (a practice toss at 19:36), 2 after the end of 5.mp4 in the test library's court
+  for it, and 8 around time-outs in two professional sets.
+- **Not used to build it at the time**: the professional sets. (Since later on 24 December the rally finder
+  learns from them, so they are no longer a clean test.) No marked rally was lost, and all 7 long stoppages were
+  found. The other recordings were looked at while building it, so their figures flatter it.
+- **Made harder on purpose**, before the last rule and the whistle were added: no real rally lost with people
+  missing, servers hidden, an end hidden or no ball seen. Cutting videos into 3-minute clips lost 2 of about
+  1,261, and 6 or 12-minute clips none. **Adding made-up stray balls lost 23 of 633**, so a busy court next door
+  is the weak spot.
+- **Still wrong**: set numbers and scores don't use the breaks yet. On the two professional sets the rally
+  finder also counts about 35 ball throws between rallies in each, which this doesn't touch.
+
+Reproduce: `vball periods --library <library> --truth data/m2/periods.json`. It saves no match.
+
+## Finding rallies by the referee's whistle as well (measured, 2026-12-24)
+
+The app now listens for the referee. It learns each match's own whistle from what keeps time with the rallies
+seen in the picture, so whistles from other courts don't count, and settles the rallies from both.
+
+**Against rallies marked by hand.** A rally counts as found when it and a marked one share at least half of
+the two together.
+
+| Video | Marked | Before: found, false, F1 | With the whistle |
+| --- | --- | --- | --- |
+| Game 1 | 115 | 78, 29, 0.703 | 110, 6, **0.952** |
+| Game 2 | 40 | 40, 1, 0.988 | 40, 1, 0.988 |
+| Game 3 | 42 | 42, 0, 1.000 | 41, 1, 0.976 |
+| Game 4 | 38 | 36, 3, 0.935 | 38, 0, 1.000 |
+| Game 5 | 36 | 31, 5, 0.861 | 36, 2, 0.973 |
+| Game 6 | 44 | 43, 2, 0.966 | 44, 2, 0.978 |
+| All | 315 | 270, 40, 0.864 | 309, 12, **0.972** |
+
+These matches were used to build it. The checks below say how much that flatters it.
+
+- **Each match left out in turn** (in the prototype): mean F1 0.914 before, 0.977 with the whistle. Game 1, whose
+  hall the picture's finder never learned, went from 0.703 to 0.934. The whistle alone gave 0.39: it helps only
+  together with the picture.
+- **Matches it was never tuned on**: 7.mp4, 8.mp4 and the videos of 20 July (morning) and 16 September. The two
+  versions differ in 39 places. Claude judged each from the pictures without knowing which version said what:
+  21 better, 11 worse, 7 the same. One number, how many blasts are quiet ones, was chosen after seeing one of
+  these mistakes.
+- **A match nobody had looked at** (two sets of the second video of 20 July): 19 places differ, judged the same
+  way: 17 better, 1 worse, 1 the same. Three were hard to see; without them 14, 1 and 1.
+- **Against a scoreboard**: 8.mp4 ended 22–13, so 35 rallies. The app finds 36: those 35 and the stretch at 268 s
+  that isn't one. The rally at 368 s, missed until now, is found.
+- **Not every referee can be used.** No usable whistle was found in the video of 13 July or in two professional
+  sets, and four more have no sound. Those go by the picture alone: see the next section.
+- **Made harder on purpose** (mean F1, 0.914 without a whistle): half of the whistles taken out 0.945, three
+  quarters 0.931; sound a second late 0.981; 3 and 6-minute clips 0.958. **A second referee just as loud** all but
+  cancels the gain, 0.917 to 0.926, and once cost Game 2 0.127.
+- **The score is not used to find rallies.** It drifts by up to three rallies a set, and every break between
+  sets is found without it. Better rallies do help the score: in the 16 September video set 1 now ends 25–20,
+  21 seconds before the real break, where it used to end two minutes after it.
+- **Time**: about 5 s a match, once.
+
+Reproduce: `vball periods --library <library> --truth data/m2/periods.json --list`. The left-out, harder and
+blind tests were scratch scripts and are not kept.
+
+## Matches without a whistle (measured, 2026-12-24)
+
+Some games have no whistle, no sound, or a referee who can't be heard. Three things changed for them:
+
+- The finder that reads the picture was trained again, on four professional sets too and on matches where the
+  whistle had shown where the rallies are. Four training runs are now asked together instead of one.
+- Without a whistle, how long rallies and waits last is learned from the match itself.
+- Another court's whistle is refused more strictly when a match has none of its own.
+
+**Halls it has never seen.** Trained afresh each time with every match of one hall left out, and the sound taken
+away. This is the fair guide to a new video. Mean F1:
+
+| Matches | Trained the old way | Now |
+| --- | --- | --- |
+| Marked club matches (six) | 0.826 | **0.929** |
+| of those, Game 1 | 0.668 | 0.884 |
+| Professional sets (four) | 0.497 | 0.885 |
+| With the whistle, club matches | | 0.968 |
+
+- **13 July**, a hard video with no usable whistle: Claude marked 16 rallies in five minutes of it. In that test
+  14 are found (11 before), F1 0.686 (0.562). Some false ones remain.
+- **A match not trained on**, though its hall was, with the sound taken away: judged blind, 17 places. 3 right,
+  6 false and 8 missed, against 1, 10 and 10 before sound was used. With its whistle: 8, 3 and 3.
+- **With a whistle the new finder gains little**: over 58 places judged blind, 15 mistakes against 17. Its gain
+  is for matches without. The picture now counts for more beside the whistle (0.1, was 0.07): on halls left out,
+  that gave 0.968 against 0.953, and 0.933 against 0.918 with another match's whistles mixed in.
+- **The six marked matches with their whistles**, now that the finder has learned from them: 313 of 315 found,
+  8 false, F1 0.984.
+- **Whistles of other matches.** Each of 15 matches was given the sound of 16 others: 240 false whistles.
+  All but one were refused, and with another set of moved times all of them. The 12 usable whistles that belong
+  to their match were kept both times.
+- **Nothing real left out as warm-up or a break**: 0 of 1,082 with sound, 0 of 1,075 with all sound taken away.
+  2 of 15 and 3 of 46 rallies outside play are still counted. The finder has learned from most of these matches,
+  so this flatters it.
+- **Your corrected match**, 8.mp4, would have gained a false rally at 562 s, 23–13. Matches you have corrected now
+  keep the rallies they had, and it stays 22–13 with all 12 corrections.
+- **Tried and dropped**: looking again for unsure rallies in long gaps. It added as many false ones as real.
+
+The professional sets, 7.mp4, 8.mp4, 16 September and the morning of 20 July now train the finder. Only the second
+video of 20 July is still a clean test.
+
+## Guessing who players are (measured, 2026-12-24)
+
+Six matches of two teams that you had named, 39 players in all. Each match was guessed as if it had no names,
+from the other matches of the same team.
+
+| Named matches to go by | Right | Marked sure, and right |
+| --- | --- | --- |
+| 1 | 34 of 39 | 33 of 33 |
+| Up to 2 | 39 of 39 | 34 of 34 |
+| All others (1 for Group Chat, 3 for Sky Breakers) | 39 of 39 | 37 of 37 |
+
+- **Before**: height and playing habits got 8 to 13% for Sky Breakers, where chance is about 14%, and 57% for
+  Group Chat.
+- **The 5 misses with one match**: two players swapped, and three who weren't in that match.
+- **2.mp4, which had no names**: all 7 guesses agreed with what Claude had worked out by looking at the pictures.
+  **You haven't confirmed them.**
+- **Few pictures of a face** (tried by leaving pictures out, in a prototype): 85% right with no faces, 89% with 1,
+  93% with 2, 98% with 5, all with more.
+- **Someone new**: 2% of players whose own name was left out were wrongly marked sure, and no opponents were. They
+  are still given a guess, marked "not sure".
+- **Weak spots**: only two teams were tested, and the limits were set on the same matches, so expect somewhat
+  worse elsewhere. In different clothes and with no face to be seen, body and clothes say little.
+- **Speed**: about 10 to 17 s a match, 56 pictures each.
+
+Reproduce: `vball recognise <video> --library <library>` for each match, then `vball recognise --library <library>
+--most 1`.
+
+## Who won (checked, 2026-12-24)
+
+Auto now names whoever is ahead when the recording ends. The nine matches in the library, two of them held against
+the scoreboard in the picture:
+
+| Match | On the card | Scoreboard |
+| --- | --- | --- |
+| 8.mp4 | Lost 13–22 | 13–22 |
+| 1.mp4, from the file brought in | Level 22–25, 25–21, 11–11 | One set each, 10–11 in the third shortly before the end |
+| 16 September | Won 25–20, 26–24, 14–5 | Not checked |
+| 5.mp4 | Probably won 20–17 | Not checked |
+| 6.mp4 | Lost 8–25, 5–8 | Not checked |
+| 4.mp4 | Probably lost 18–20 | Not checked |
+| 7.mp4 | Lost 18–25, 1–1 | Not checked |
+| 2.mp4 | Lost 6–25, 5–5 | Not checked |
+| 3.mp4 | Nothing, as no team is named | Not checked |
+
+- **The app's own count of 1.mp4** ends 14–12 in the third set, where the board says 10–11: a few points off, which
+  is why close matches say "Probably".
+- **Weak spots**: 8.mp4 has 11 rallies checked by hand, so it is an easy one. The 90% was measured on that match
+  alone.
+
+## Several videos as one match (measured, 2026-12-24)
+
+### Telling the teams apart by kit colour
+
+Every pair of the nine videos in the library, 36 in all. The side that is yours is taken as the same team in each,
+though it plays as two teams, Sky Breakers and Group Chat, and may have changed kit between evenings. The measure is how
+much better the colours fit one way round than the other.
+
+| Difference | Pairs | Right |
+| --- | --- | --- |
+| 0.03 or more | 12 | 12 |
+| Less than 0.03 | 24 | 19 |
+
+The largest wrong answer was 0.017, so the app decides by itself from 0.03 and asks below that. Pairs filmed on the
+same evening, which are the ones likely to be grouped:
+
+| Pair | Difference | Answer |
+| --- | --- | --- |
+| 2.mp4 and 4.mp4 | 0.156 | Right |
+| 2.mp4 and 3.mp4 | 0.119 | Right |
+| 3.mp4 and 4.mp4 | 0.110 | Right |
+| 5.mp4 and 6.mp4 | 0.050 | Right |
+| 7.mp4 and 8.mp4 | 0.001 | Right, but too close, so it asks unless the teams are named |
+
+- **Weak spots**: the limit was chosen on these same pairs. All 12 that pass it have the teams the same way round in
+  both videos; the 14 where they are swapped never got above 0.012, so those will be asked about.
+
+### Playing and counting them as one
+
+Tried in the app on a copy of the library, with 2.mp4, 3.mp4 and 4.mp4 as one match, 7.mp4 with 8.mp4, and 5.mp4 with
+6.mp4:
+
+- **Playing on** from one video to the next left a gap of 32 ms, about one picture, with the boxes still drawn.
+- **Counting**: 41, 42 and 38 rallies became one match of 121, in four sets: 6–25, 6–4, 18–24 and 19–19. The video
+  with the fourth set stops at 19–19, and the second set has only 10 points on film.
+- **Score carried on**: 7.mp4 stops at 1–1 in the second set and 8.mp4 goes on from there to 14–23, with its teams
+  turned round to match.
+- **Season**: grouping 7.mp4 and 8.mp4 took the team from 4 matches to 3, with the same 312 rallies. Ungrouping gave
+  8.mp4 its own score back, 22–13.
+- **Exporting** the seconds around both joins gave one file of 48 seconds with sound, and the score drawn on it went on
+  to sets 3 and 4. The whole 44 minutes were not exported.
+- **Not tried**: groups of more than three videos, videos from different cameras, and a video stopped in the middle of
+  a rally.

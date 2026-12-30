@@ -2,6 +2,15 @@
 //! and stood on the court: under their feet, lifted when they jump, and turned
 //! the way the camera saw them.
 
+mod arms;
+mod close;
+pub(super) mod motion;
+mod portrait;
+mod read;
+mod views;
+pub use close::{Close, build_close, load_close};
+pub use views::player_views;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::Path;
@@ -12,6 +21,7 @@ use ts_rs::TS;
 use vball_geometry::Camera;
 use vball_store::Library;
 use vball_vision::manifest::Manifest;
+use vball_vision::motion::MotionModel;
 use vball_vision::pose3d::{Pose3d, Pose3dModel};
 use vball_vision::runtime::Runtime;
 
@@ -20,7 +30,7 @@ use crate::interpolate::person_could;
 use crate::technique::{Boxes, camera};
 
 /// Changes when bodies are worked out differently, so they are made again.
-const MADE: u32 = 6;
+const MADE: u32 = 11;
 /// Numbers from here up are for players nobody is named on.
 pub const UNNAMED: u16 = 10_000;
 /// How long a track can go unseen and still be carried on.
@@ -33,6 +43,8 @@ const LEAST: usize = 5;
 const MARGIN_MS: i64 = 600;
 /// The most people read, those on screen longest first.
 const PEOPLE: usize = 16;
+/// Read at once by the first model. More would be no quicker.
+const TOGETHER: usize = 16;
 
 /// The model's points kept: the body (COCO's 17), big toes, heels, and for each
 /// hand the knuckles of the middle, first and little fingers.
@@ -72,6 +84,12 @@ pub struct PoseFrame {
     /// How sure the model was of the body, 0 to 1; nought for one predicted
     /// while they were out of sight.
     pub sure: f32,
+    /// Where their movement was read as a whole: which way each bone is turned
+    /// from arms straight out, y up and z ahead, as the first three numbers of
+    /// a quaternion in ten-thousandths. See `motion::TURNED` for which bones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turns: Option<Vec<i16>>,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
@@ -346,6 +364,12 @@ fn stamp(
     let manifest = Manifest::read(models)?;
     let sha = &manifest.get(POSE3D_MODEL)?.sha256;
     let mut hash = DefaultHasher::new();
+    // Read again once the models that give them movement are there.
+    if vball_vision::motion::ready(&manifest, models) {
+        for name in vball_vision::motion::MODELS {
+            manifest.get(name)?.sha256.hash(&mut hash);
+        }
+    }
     for v in camera
         .rotation
         .iter()
@@ -396,14 +420,23 @@ pub fn load(
 /// Which pictures to read.
 struct Clock {
     next_ms: f64,
+    /// Pictures read a second.
+    rate: f64,
 }
 
 impl Clock {
+    fn new(from_ms: i64, rate: f64) -> Clock {
+        Clock {
+            next_ms: from_ms as f64,
+            rate,
+        }
+    }
+
     fn due(&mut self, t: i64) -> bool {
         if (t as f64) < self.next_ms - 1.0 {
             return false;
         }
-        let step = 1000.0 / RATE;
+        let step = 1000.0 / self.rate;
         self.next_ms = if self.next_ms + step <= t as f64 {
             t as f64 + step
         } else {
@@ -866,100 +899,23 @@ fn steady(times: &[i64], values: &mut [f64], sigma_ms: f64) {
     }
 }
 
-/// Makes one rally's bodies and saves them in the library.
-#[allow(clippy::too_many_arguments)]
-pub fn build(
-    library: &Library,
-    id: i64,
-    models: &Path,
-    runtime: &Runtime,
-    from: i64,
-    to: i64,
-    progress: &mut Progress,
-) -> Result<Bodies> {
-    let video = library.get(id)?.video;
-    let proxy = library.proxy_path(id);
-    let path = Path::new(&video.path);
-    let path = if path.is_file() {
-        path
-    } else {
-        proxy.as_path()
-    };
-    if !path.is_file() {
-        bail!("the video is no longer at {}", video.path);
-    }
-    let camera = camera(library, id)?.context("mark the court first")?;
-    let boxes = Boxes::of(library, id)?;
-    let stamp = stamp(library, id, models, &camera, &boxes, from, to)?;
-    let aspect = (camera.width / camera.height) as f32;
-    let boxes = everyone(&boxes, aspect, from - MARGIN_MS, to + MARGIN_MS);
-    let people = people(&boxes, &camera, from - MARGIN_MS, to + MARGIN_MS);
-    let mut readings: Vec<Vec<Reading>> = people.iter().map(|_| Vec::new()).collect();
-    let floor = super::hall::load(library, id, models)?
-        .0
-        .map(|h| h.floor_colour);
-    let mut colours: Vec<Colours> = people
-        .iter()
-        .map(|_| Colours {
-            floor,
-            ..Colours::default()
-        })
-        .collect();
-
-    let manifest = Manifest::read(models)?;
-    let mut model = Pose3dModel::open(manifest.get(POSE3D_MODEL)?, models, runtime)?;
-    // The video's own size, so the small far players keep their detail.
-    let size = (video.width, video.height);
-    let start_ms = (video.start_s * 1000.0).round() as i64;
-    let first = from - MARGIN_MS;
-    let last = to + MARGIN_MS;
-    let mut source = vball_media::stream(
-        path,
-        Some((first as f64 / 1000.0 - 0.1).max(0.0)),
-        size.0,
-        size.1,
-    )?;
-    let mut clock = Clock {
-        next_ms: first as f64,
-    };
-    let span = (last - first).max(1);
+/// Readings made into bodies: each person stood on the court, lifted where
+/// they jumped, and fitted to the pictures and to how bodies move. `order` says
+/// whose each list of readings is, `colours` what they wore, and `touched` when
+/// the ball was played.
+fn shape(
+    camera: &Camera,
+    boxes: &Boxes,
+    order: &[u16],
+    readings: Vec<Vec<Reading>>,
+    colours: &[Colours],
+    touched: &[i64],
+) -> Vec<Body> {
     let tall_over_wide = (camera.height / camera.width) as f32;
-    let leaps = leaps(&boxes, &people, first, last, tall_over_wide);
-    let mut input = Vec::new();
-    let mut pictures = 0usize;
-    while let Some(picture) = source.read()? {
-        let t = picture.t_ms - start_ms;
-        if t > last {
-            break;
-        }
-        if t < first || !clock.due(t) {
-            continue;
-        }
-        for (slot, &person) in people.iter().enumerate() {
-            if leaps[slot].iter().any(|&(a, b)| a < t && t < b) {
-                continue;
-            }
-            let Some(bbox) = boxes.at(person, t) else {
-                continue;
-            };
-            let crop = model.crop(bbox, size);
-            input.clear();
-            model.prepare(&picture.rgb, size, crop, &mut input);
-            let pose = model.estimate(crop, &input, size)?;
-            if pictures.is_multiple_of(4) {
-                colours[slot].sample(&picture.rgb, size, &pose);
-            }
-            readings[slot].push(Reading { t_ms: t, pose });
-        }
-        pictures += 1;
-        progress("bodies", ((t - first) * 100 / span) as usize, 100)?;
-    }
-
     // One number given to two people: each is followed on its own from here,
     // and they are put together again at the end.
-    let order = people;
     let (mut people, mut parts, mut worn) = (Vec::new(), Vec::new(), Vec::new());
-    for ((&person, list), colour) in order.iter().zip(readings).zip(&colours) {
+    for ((&person, list), colour) in order.iter().zip(readings).zip(colours) {
         let seen = list
             .into_iter()
             .filter_map(|r| Some((r.t_ms, boxes.at(person, r.t_ms)?, r)))
@@ -1145,14 +1101,11 @@ pub fn build(
     }
 
     // Fit each to the pictures and to how bodies move, all at once.
-    let played = touches(library, id, from, to)?;
-    let times: Vec<i64> = played.iter().map(|t| t.t_ms).collect();
     let fitted: Vec<Vec<smooth::Fitted>> = std::thread::scope(|scope| {
         let running: Vec<_> = guessed
             .iter()
             .map(|(_, _, samples, height, tall, _)| {
-                let (camera, times) = (&camera, &times);
-                scope.spawn(move || smooth::fit(camera, *height, *tall, samples, times))
+                scope.spawn(move || smooth::fit(camera, *height, *tall, samples, touched))
             })
             .collect();
         running
@@ -1184,11 +1137,149 @@ pub fn build(
                         .map(|v| (v * 1000.0).round().clamp(-30000.0, 30000.0) as i16)
                         .collect(),
                     sure: (5..17).map(|j| r.pose[j][3]).sum::<f32>() / 12.0,
+                    turns: None,
                 })
                 .collect(),
         })
         .collect();
-    let mut bodies = rejoin(bodies, &order);
+    rejoin(bodies, order)
+}
+
+/// Where everyone's shoulders, elbows and wrists were first read in the picture.
+fn arms_read(camera: &Camera, people: &[u16], readings: &[Vec<Reading>]) -> arms::FirstRead {
+    let size = [camera.width, camera.height, 1.0];
+    let arms = |pose: &Pose3d| {
+        std::array::from_fn(|k| {
+            let [x, y, _, sure] = pose[LS + k];
+            std::array::from_fn(|c| f64::from([x, y, sure][c]) * size[c])
+        })
+    };
+    let each = people.iter().zip(readings);
+    each.flat_map(|(&who, list)| list.iter().map(move |r| ((who, r.t_ms), arms(&r.pose)))).collect()
+}
+
+/// Gives bodies the movement of the whole of each stretch they were seen for,
+/// where that can be done here. If its models won't run, as on a card with too
+/// little memory, the bodies are left as they were first read.
+#[allow(clippy::too_many_arguments)]
+fn moved(
+    bodies: &mut [Body],
+    camera: &Camera,
+    film: &motion::Film,
+    model: Option<Result<MotionModel>>,
+    played: &[hidden::Played],
+    first: &arms::FirstRead,
+    progress: &mut dyn FnMut(usize) -> Result<()>,
+) -> Result<()> {
+    let Some(model) = model else {
+        return Ok(());
+    };
+    let mut stopped = None;
+    let done = motion::act(bodies, camera, film, model, played, first, &mut |done| {
+        progress(done).map_err(|e| {
+            stopped = Some(e);
+            anyhow::anyhow!("stopped")
+        })
+    });
+    match (stopped, done) {
+        (Some(e), _) => Err(e),
+        (None, Err(e)) => {
+            eprintln!("bodies keep their first reading: {e:#}");
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Makes one rally's bodies and saves them in the library.
+#[allow(clippy::too_many_arguments)]
+pub fn build(
+    library: &Library,
+    id: i64,
+    models: &Path,
+    runtime: &Runtime,
+    from: i64,
+    to: i64,
+    progress: &mut Progress,
+) -> Result<Bodies> {
+    let video = library.get(id)?.video;
+    let proxy = library.proxy_path(id);
+    let path = Path::new(&video.path);
+    let path = if path.is_file() {
+        path
+    } else {
+        proxy.as_path()
+    };
+    if !path.is_file() {
+        bail!("the video is no longer at {}", video.path);
+    }
+    let camera = camera(library, id)?.context("mark the court first")?;
+    let boxes = Boxes::of(library, id)?;
+    let stamp = stamp(library, id, models, &camera, &boxes, from, to)?;
+    let aspect = (camera.width / camera.height) as f32;
+    let boxes = everyone(&boxes, aspect, from - MARGIN_MS, to + MARGIN_MS);
+    let people = people(&boxes, &camera, from - MARGIN_MS, to + MARGIN_MS);
+    let mut readings: Vec<Vec<Reading>> = people.iter().map(|_| Vec::new()).collect();
+    let floor = super::hall::load(library, id, models)?
+        .0
+        .map(|h| h.floor_colour);
+    let mut colours: Vec<Colours> = people
+        .iter()
+        .map(|_| Colours {
+            floor,
+            ..Colours::default()
+        })
+        .collect();
+
+    let manifest = Manifest::read(models)?;
+    // The video's own size, so the small far players keep their detail.
+    let film = motion::Film {
+        path,
+        size: (video.width, video.height),
+        start_ms: (video.start_s * 1000.0).round() as i64,
+    };
+    let first = from - MARGIN_MS;
+    let last = to + MARGIN_MS;
+    let span = (last - first).max(1);
+    // How much of the work the first reading is.
+    let able = motion::able(&manifest, models, runtime.device);
+    let share = if able { 25 } else { 100 };
+    let tall_over_wide = (camera.height / camera.width) as f32;
+    let leaps = leaps(&boxes, &people, first, last, tall_over_wide);
+    let open = || MotionModel::open(&manifest, models, runtime);
+    let movement = std::thread::scope(|scope| {
+        // Being large, these are opened during the first reading.
+        let movement = able.then(|| scope.spawn(&open));
+        let spec = manifest.get(POSE3D_MODEL)?;
+        let mut model = Pose3dModel::open(spec, models, runtime, TOGETHER)?;
+        let stretch = read::Stretch {
+            film: &film,
+            first,
+            last,
+            rate: RATE,
+            boxes: &boxes,
+            people: &people,
+            leaps: &leaps,
+        };
+        read::poses(&mut model, &stretch, &mut |seen| {
+            if seen.nth.is_multiple_of(4) {
+                colours[seen.slot].sample(seen.picture, film.size, &seen.pose);
+            }
+            readings[seen.slot].push(Reading { t_ms: seen.t_ms, pose: seen.pose });
+            progress("bodies", ((seen.t_ms - first) * share / span) as usize, 100)
+        })?;
+        anyhow::Ok(movement.map(|m| m.join().expect("opening the models failed")))
+    })?;
+    // A small card may only have room for them once the first model is gone.
+    let movement = movement.map(|m| m.or_else(|_| open()));
+
+    let played = touches(library, id, from, to)?;
+    let times: Vec<i64> = played.iter().map(|t| t.t_ms).collect();
+    let first = arms_read(&camera, &people, &readings);
+    let mut bodies = shape(&camera, &boxes, &people, readings, &colours, &times);
+    moved(&mut bodies, &camera, &film, movement, &played, &first, &mut |done| {
+        progress("bodies", share as usize + done * (100 - share as usize) / 100, 100)
+    })?;
     hidden::keep(&mut bodies, &camera, &played);
     let out = Bodies {
         stamp,
@@ -1250,7 +1341,7 @@ mod tests {
 
     #[test]
     fn the_clock_reads_thirty_a_second() {
-        let mut clock = Clock { next_ms: 0.0 };
+        let mut clock = Clock::new(0, RATE);
         let read = (0..360)
             .map(|i| i * 1000 / 60)
             .filter(|&t| clock.due(t))
@@ -1300,6 +1391,7 @@ mod tests {
                     lift: 0.0,
                     joints: Vec::new(),
                     sure: 1.0,
+                    turns: None,
                 })
                 .collect(),
         };

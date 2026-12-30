@@ -101,6 +101,7 @@ pub fn touches(library: &Library, id: i64) -> Result<Vec<Touched>> {
 }
 
 /// Everyone's box, picture by picture, as the version in use has them.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Boxes(BTreeMap<i64, Vec<(u16, [f32; 4])>>);
 
 fn overlap(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -115,6 +116,18 @@ fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
     let both = overlap(a, b);
     let either = area(a) + area(b) - both;
     if either > 0.0 { both / either } else { 0.0 }
+}
+
+impl std::hash::Hash for Boxes {
+    /// By who was where, to a five-hundredth of the picture.
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        for (t, all) in &self.0 {
+            t.hash(state);
+            for (person, b) in all {
+                (person, b.map(|v| (v * 500.0).round() as i32)).hash(state);
+            }
+        }
+    }
 }
 
 impl Boxes {

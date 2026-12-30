@@ -9,12 +9,13 @@ import type { RosterEntry } from "./bindings/RosterEntry";
 import type { Season } from "./bindings/Season";
 import type { Team as TeamData } from "./bindings/Team";
 import { pct, type Play } from "./charts";
-import { Report } from "./Report";
+import { Metrics } from "./Metrics";
 import { Scout } from "./Scout";
-import { record } from "./squads";
+import { namedOpponents, record } from "./squads";
 import { type Kind, show, TrendChart, type TrendPoint } from "./viz";
+import { centimetres, date, formats, tall } from "./units";
 
-const TABS = ["Recommendations", "Report", "Trends", "Roster", "Compare", "Game plan"] as const;
+const TABS = ["Recommendations", "Metrics", "Trends", "Roster", "Compare", "Game plan"] as const;
 export type Tab = (typeof TABS)[number];
 
 const field = "min-w-0 text-sm";
@@ -41,15 +42,17 @@ export function Team({ id, tab, onTab, onBack, play }: Props) {
   return (
     <main className="flex h-full flex-col gap-3 p-4">
       <header className="no-print flex flex-wrap items-center gap-2">
-        <button className="button" onClick={onBack}>← Matches</button>
+        <button className="button" onClick={onBack}>← Teams</button>
         <h1 className="title mr-auto">{data?.team.name ?? "Team"}</h1>
-        <label className="flex items-center gap-1 text-sm">
-          Season
-          <select className="button" value={season ?? "*"} onChange={(e) => setSeason(e.target.value === "*" ? null : e.target.value)}>
-            <option value="*">all</option>
-            {data?.seasons.map((s) => <option key={s} value={s}>{s}</option>)}
-          </select>
-        </label>
+        {(season !== null || !!data?.seasons.length) && (
+          <label className="flex items-center gap-1 text-sm">
+            Season
+            <select className="button" value={season ?? "*"} onChange={(e) => setSeason(e.target.value === "*" ? null : e.target.value)}>
+              <option value="*">all</option>
+              {data?.seasons.map((s) => <option key={s} value={s}>{s}</option>)}
+            </select>
+          </label>
+        )}
         <div role="tablist" className="tabs">
           {TABS.map((t) => (
             <button key={t} role="tab" aria-selected={tab === t} className="tab" onClick={() => onTab(t)}>{t}</button>
@@ -65,12 +68,12 @@ export function Team({ id, tab, onTab, onBack, play }: Props) {
           <p className="text-dim" role="status">Adding up the matches…</p>
         ) : tab === "Recommendations" ? (
           <Coach team={id} season={season} play={play} />
-        ) : tab === "Report" ? (
-          <Report title={data.team.name} data={data.report} teams={names} videos={data.matches.map((m) => m.video)} write={(file) => api.exportSeason(id, season, file)} play={play} onClose={onBack} span="over the matches counted">
+        ) : tab === "Metrics" ? (
+          <Metrics title={data.team.name} data={data.report} teams={names} videos={data.matches.flatMap((m) => m.videos)} play={play} onClose={onBack} span="over the matches counted">
             <MatchTable data={data} play={play} />
             <Opponents data={data} />
             <p className="text-xs text-dim">Players are listed once you have named them, and compared with each other: who someone unnamed is can't be carried from one match to the next.</p>
-          </Report>
+          </Metrics>
         ) : tab === "Trends" ? (
           <Trends data={data} play={play} />
         ) : tab === "Roster" ? (
@@ -101,19 +104,20 @@ export function Value({ label, figure, kind = "share", play }: { label: string; 
 }
 
 function MatchTable({ data, play }: { data: Season; play: Play }) {
+  const dated = data.matches.some((m) => m.date);
   return (
     <section className="card overflow-x-auto" aria-label="Matches counted">
       <h2 className="heading mb-2">{data.matches.length} {data.matches.length === 1 ? "match" : "matches"}</h2>
       <table className="data text-sm">
         <thead>
-          <tr>{["Date", "Video", "Against", "Points won", "Side-out", "Attack efficiency", "Pass rating"].map((h) => <th key={h}>{h}</th>)}</tr>
+          <tr>{[...(dated ? ["Date"] : []), "Video", "Against", "Points won", "Side-out", "Attack efficiency", "Pass rating"].map((h) => <th key={h}>{h}</th>)}</tr>
         </thead>
         <tbody>
           {data.matches.map((m) => (
             <tr key={m.video}>
-              <td>{m.date || "–"}</td>
+              {dated && <td>{date(m.date) || "–"}</td>}
               <td>{m.name}</td>
-              <td>{m.opponent}</td>
+              <td>{m.opponent || "–"}</td>
               <td><Value label={`${m.name}: points won`} figure={m.points} play={play} /></td>
               <td><Value label={`${m.name}: side-out`} figure={m.side_out} play={play} /></td>
               <td><Value label={`${m.name}: attacks`} figure={m.efficiency} kind="number" play={play} /></td>
@@ -129,7 +133,8 @@ function MatchTable({ data, play }: { data: Season; play: Play }) {
 /** How the team has done against each side it played. */
 function Opponents({ data }: { data: Season }) {
   const rows = record(data);
-  if (!rows.length) return null;
+  // With nobody named, it would only say the whole record again.
+  if (!namedOpponents(data).length) return null;
   return (
     <section className="card overflow-x-auto" aria-label="Against each opponent">
       <h2 className="heading mb-1">Against each opponent</h2>
@@ -171,7 +176,7 @@ function Trends({ data, play }: { data: Season; play: Play }) {
       const p = match.players.find((p) => p.key === who);
       return p && m.of(p);
     })();
-    return figure ? [{ label: match.date || match.name, figure }] : [];
+    return figure ? [{ label: date(match.date) || match.name, figure }] : [];
   });
   const squad = data.report.players.filter((p) => p.team === 1).map((p) => m.season(p)).filter((f) => f.of > 0 && f.value != null);
   const weight = squad.reduce((n, f) => n + f.of, 0);
@@ -209,22 +214,42 @@ const blank = (team: number, season: string): RosterEntry => ({
   id: 0, team, season, name: "", number: "", position: "", height_cm: null, reach_cm: null, libero: false, captain: false,
 });
 
-function Entry({ entry, save, forget }: { entry: RosterEntry; save: (e: RosterEntry) => void; forget: (() => void) | null }) {
+/** A height, typed in either system. What can't be a height is put back as it was. */
+function Size({ label, cm, set, done }: { label: string; cm: number | null; set: (cm: number | null) => void; done: () => void }) {
+  const [typed, setTyped] = useState<string | null>(null);
+  const metric = formats().lengths === "metric";
+  return (
+    <input
+      className={`${field} w-24`}
+      aria-label={label}
+      aria-invalid={!!typed?.trim() && centimetres(typed) == null}
+      title={metric ? "In centimetres, or feet and inches such as 5'10\"" : "Such as 5'10\", or 178 cm"}
+      value={typed ?? (cm == null ? "" : metric ? cm : tall(cm))}
+      onChange={(e) => {
+        const text = e.target.value;
+        setTyped(text);
+        const read = centimetres(text);
+        if (read != null || !text.trim()) set(read);
+      }}
+      onBlur={() => { setTyped(null); done(); }}
+    />
+  );
+}
+
+function Entry({ entry, save, forget }: { entry: RosterEntry; save: (e: RosterEntry) => Promise<boolean>; forget: (() => void) | null }) {
   const [now, setNow] = useState(entry);
   const [asking, setAsking] = useState(false);
   useEffect(() => setNow(entry), [JSON.stringify(entry)]);
   const commit = (next = now) => {
-    if (next.name.trim() && JSON.stringify(next) !== JSON.stringify(entry)) save(next);
+    if (next.name.trim() && JSON.stringify(next) !== JSON.stringify(entry)) void save(next);
   };
   const text = (key: "name" | "number" | "position", label: string, width: string) => (
     <td className="pr-1">
       <input className={`${field} ${width}`} aria-label={label} value={now[key]} onChange={(e) => setNow({ ...now, [key]: e.target.value })} onBlur={() => entry.id && commit()} />
     </td>
   );
-  const whole = (key: "height_cm" | "reach_cm", label: string) => (
-    <td className="pr-1">
-      <input className={`${field} w-20`} type="number" min={80} max={380} aria-label={label} value={now[key] ?? ""} onChange={(e) => setNow({ ...now, [key]: e.target.value ? Number(e.target.value) : null })} onBlur={() => entry.id && commit()} />
-    </td>
+  const size = (key: "height_cm" | "reach_cm", label: string) => (
+    <td className="pr-1"><Size label={label} cm={now[key]} set={(cm) => setNow({ ...now, [key]: cm })} done={() => entry.id && commit()} /></td>
   );
   const tick = (key: "libero" | "captain", label: string) => (
     <td className="pr-1 text-center">
@@ -242,15 +267,15 @@ function Entry({ entry, save, forget }: { entry: RosterEntry; save: (e: RosterEn
         {text("name", `Name of ${who}`, "w-40")}
         {text("number", `Number of ${who}`, "w-16")}
         {text("position", `Position of ${who}`, "w-28")}
-        {whole("height_cm", `Height of ${who} in centimetres`)}
-        {whole("reach_cm", `Standing reach of ${who} in centimetres`)}
+        {size("height_cm", `Height of ${who}`)}
+        {size("reach_cm", `Standing reach of ${who}`)}
         {tick("libero", `${who} is libero`)}
         {tick("captain", `${who} is captain`)}
         <td>
           {entry.id ? (
             <button className="button" onClick={() => setAsking(true)}>Delete</button>
           ) : (
-            <button className="button primary" disabled={!now.name.trim()} onClick={() => { commit(); setNow(entry); }}>Add</button>
+            <button className="button primary" disabled={!now.name.trim()} onClick={() => void save(now).then((saved) => saved && setNow(entry))}>Add</button>
           )}
         </td>
       </tr>
@@ -276,6 +301,7 @@ function Roster({ team, season, changed }: { team: TeamData; season: string; cha
   const [pasted, setPasted] = useState("");
   const [said, setSaid] = useState<string | null>(null);
   const [name, setName] = useState(team.name);
+  const unit = formats().lengths === "metric" ? "cm" : "ft in";
   const fail = (e: unknown) => setSaid(String(e));
   const read = () => api.roster(team.id).then(setList, fail);
   useEffect(() => void read(), [team.id]);
@@ -283,7 +309,8 @@ function Roster({ team, season, changed }: { team: TeamData; season: string; cha
     void read();
     changed();
   };
-  const save = (e: RosterEntry) => void api.savePlayer(e).then(then, fail);
+  /** Whether it was saved, so that what was typed for a new player isn't lost when it wasn't. */
+  const save = (e: RosterEntry) => api.savePlayer(e).then(() => { setSaid(null); then(); return true; }, (e) => { fail(e); return false; });
   const bring = (text: string) =>
     void api.importRoster(team.id, season, text).then((n) => {
       setSaid(`${n} ${n === 1 ? "player" : "players"} read`);
@@ -299,7 +326,7 @@ function Roster({ team, season, changed }: { team: TeamData; season: string; cha
         </label>
         <label className="flex items-center gap-1.5">
           <input type="checkbox" checked={team.under18} onChange={(e) => void api.saveTeam({ ...team, under18: e.target.checked }).then(changed, fail)} />
-          Under 18: faces are blurred in exported video
+          Under 18: faces are never measured, and are blurred in exported video
         </label>
       </section>
       {said && <p role="status">{said}</p>}
@@ -307,7 +334,7 @@ function Roster({ team, season, changed }: { team: TeamData; season: string; cha
         <h2 className="mb-2 font-semibold">Roster {season && <span className="font-normal text-dim">· new players join season {season}</span>}</h2>
         <table className="text-left">
           <thead>
-            <tr>{["Name", "No.", "Position", "Height cm", "Reach cm", "Libero", "Captain", ""].map((h) => <th key={h} className="pr-1 font-medium text-dim">{h}</th>)}</tr>
+            <tr>{["Name", "No.", "Position", `Height, ${unit}`, `Reach, ${unit}`, "Libero", "Captain", ""].map((h) => <th key={h} className="pr-1 font-medium text-dim">{h}</th>)}</tr>
           </thead>
           <tbody>
             {list.map((e) => <Entry key={e.id} entry={e} save={save} forget={() => void api.forgetPlayer(e.id).then(then, fail)} />)}
@@ -318,7 +345,7 @@ function Roster({ team, season, changed }: { team: TeamData; season: string; cha
       <section className="card flex flex-col gap-2">
         <h2 className="font-semibold">Bring in a roster</h2>
         <p className="text-dim">A table with a heading line naming its columns (name, number, position, height, reach, libero, captain), or those columns in that order.</p>
-        <textarea className={`${field} h-24 font-mono`} aria-label="Pasted roster" value={pasted} onChange={(e) => setPasted(e.target.value)} placeholder={"name,number,position,height\nAna,7,setter,178"} />
+        <textarea className={`${field} h-24 font-mono`} aria-label="Pasted roster" value={pasted} onChange={(e) => setPasted(e.target.value)} placeholder={`name,number,position,height\nAna,7,setter,${unit === "cm" ? "178" : "5'10\""}`} />
         <div className="flex gap-2">
           <button className="button" disabled={!pasted.trim()} onClick={() => bring(pasted)}>Add these</button>
           <button
@@ -351,6 +378,8 @@ function Compare({ data, play }: { data: Season; play: Play }) {
   const players = data.report.players.filter((p) => p.team === 1).sort((a, b) => b.touches - a.touches);
   const [picked, setPicked] = useState<(number | null)[]>([null, null]);
   const two = picked.map((k, i) => players.find((p) => p.key === k) ?? players[i]);
+  /** Choosing the player on the other side swaps the two, as nobody is worth comparing with themselves. */
+  const pick = (side: number, key: number) => setPicked(two.map((p, i) => (i === side ? key : p.key === key ? two[side].key : p.key)));
   if (players.length < 2) return <p className="text-sm text-dim">Comparing takes two players with touches. Name players in a match first.</p>;
   return (
     <div className="flex flex-col gap-3">
@@ -365,7 +394,7 @@ function Compare({ data, play }: { data: Season; play: Play }) {
             <th />
             {two.map((p, i) => (
               <th key={i} className="pb-2 pr-3">
-                <select className="button" aria-label={`Player ${i + 1}`} value={p?.key} onChange={(e) => setPicked(picked.map((k, j) => (j === i ? Number(e.target.value) : k)))}>
+                <select className="button" aria-label={`Player ${i + 1}`} value={p?.key} onChange={(e) => pick(i, Number(e.target.value))}>
                   {players.map((q) => <option key={q.key} value={q.key}>{q.name}</option>)}
                 </select>
               </th>

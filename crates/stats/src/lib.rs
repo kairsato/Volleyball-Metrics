@@ -72,6 +72,9 @@ pub struct Clip {
 pub struct Rally {
     #[ts(type = "number")]
     pub video: i64,
+    /// The video its match starts with: a match may be in several, and a set of it.
+    #[ts(type = "number")]
+    pub game: i64,
     pub set: u32,
     #[ts(type = "number")]
     pub from_ms: i64,
@@ -165,6 +168,11 @@ impl Record {
             out[act.rally as usize].push(act);
         }
         out
+    }
+
+    /// Reads what each touch was worth afresh, from every rally here.
+    pub fn value_touches(&mut self) {
+        report::add_points(self);
     }
 
     /// Adds another match's record after this one. Player keys must already

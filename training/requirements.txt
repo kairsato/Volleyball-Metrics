@@ -8,3 +8,4 @@ onnxsim==0.8.1
 onnxruntime-gpu[cuda,cudnn]==1.32.0
 gdown==6.5.2
 pyyaml
+spandrel==0.4.2

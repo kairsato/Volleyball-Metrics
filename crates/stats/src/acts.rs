@@ -52,10 +52,13 @@ pub fn record(video: i64, game: &Game, seen: &[Seen], teams: [u8; 2]) -> Record 
         2 => teams[1],
         _ => 0,
     };
-    let mut out = Record {
-        members: seen.iter().map(|s| s.member.clone()).collect(),
-        ..Record::default()
-    };
+    let mut out = Record::default();
+    for s in seen {
+        // Someone lost and found again can have two numbers in the video.
+        if !out.members.iter().any(|m| m.key == s.member.key) {
+            out.members.push(s.member.clone());
+        }
+    }
     for rally in game.rallies.iter().filter(|r| !r.void) {
         let index = out.rallies.len() as u32;
         let mut score = [0u32; 2];
@@ -67,6 +70,7 @@ pub fn record(video: i64, game: &Game, seen: &[Seen], teams: [u8; 2]) -> Record 
         }
         out.rallies.push(Rally {
             video,
+            game: video,
             set: rally.set,
             from_ms: rally.from_ms,
             to_ms: rally.to_ms,
@@ -261,6 +265,7 @@ pub(crate) mod tests {
         let from_ms = i64::from(n) * 20_000;
         Rally {
             video: 1,
+            game: 1,
             set: 1,
             from_ms,
             to_ms: from_ms + 1000 * touches as i64 + 1500,

@@ -12,6 +12,7 @@ use vball_geometry::Camera;
 
 use crate::ball::Point;
 use crate::flight::{End, Fitted, Flight, Sight, ends_once, fit_once};
+use crate::period::{Period, periods};
 use crate::rally::Span;
 use crate::touch::{Action, Player, Side, Touch, name_actions, settle_sides, touches};
 use crate::why::{Why, explain};
@@ -63,6 +64,15 @@ pub enum Edit {
         action: Action,
         #[serde(default)]
         spot: Option<[f32; 4]>,
+    },
+    /// Whether what was found in a stretch of video is part of the match, or the
+    /// warm-up, a break or what came after.
+    Period {
+        #[ts(type = "number")]
+        from_ms: i64,
+        #[ts(type = "number")]
+        to_ms: i64,
+        counts: bool,
     },
 }
 
@@ -126,11 +136,70 @@ pub struct Rally {
 #[derive(Serialize, Deserialize, TS, Clone, Debug, Default, PartialEq)]
 pub struct Game {
     pub rallies: Vec<Rally>,
+    /// The warm-up, the breaks and the time after the match, as far as the video
+    /// has them. `None` if they were never looked for.
+    #[serde(default)]
+    pub periods: Option<Vec<Period>>,
+    /// Which [`MADE`] put it together.
+    #[serde(default)]
+    #[ts(skip)]
+    pub made: u32,
+    /// What it was put together from, before any corrections.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(skip)]
+    pub found: Option<Found>,
 }
+
+/// The rallies found in a video, and what looked like one outside the match.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct Found {
+    pub spans: Vec<Span>,
+    pub outside: Vec<Span>,
+    /// The saved court they were found with.
+    pub court: String,
+}
+
+impl Game {
+    /// What a match the user has corrected goes on being put together from. They
+    /// have looked at its rallies, so a finder that has since changed doesn't add
+    /// or take away any. `None` if nothing was corrected, or the court is another
+    /// one now. `now` is what is found today.
+    pub fn as_left(&self, edits: &[Edit], now: &Found) -> Option<Found> {
+        if edits.is_empty() || self.rallies.is_empty() {
+            return None;
+        }
+        if let Some(found) = &self.found {
+            return (found.court == now.court).then(|| found.clone());
+        }
+        // Saved before that was kept: the rallies it has, but for those added by hand.
+        let added = |r: &Rally| {
+            edits.iter().any(|e| matches!(*e, Edit::Span { from_ms, to_ms } if (from_ms, to_ms) == (r.from_ms, r.to_ms)))
+        };
+        let had = |s: &Span| self.rallies.iter().any(|r| overlap((s.from_ms, s.to_ms), (r.from_ms, r.to_ms)));
+        Some(Found {
+            spans: self
+                .rallies
+                .iter()
+                .filter(|r| !added(r))
+                .map(|r| Span { from_ms: r.from_ms, to_ms: r.to_ms, sure: r.sure })
+                .collect(),
+            outside: now.outside.iter().filter(|s| !had(s)).copied().collect(),
+            court: now.court.clone(),
+        })
+    }
+}
+
+/// Goes up when a match put together from the same facts comes out differently,
+/// so that those saved before are put together again.
+pub const MADE: u32 = 2;
 
 /// What the rallies are built from.
 pub struct Facts<'a> {
     pub spans: &'a [Span],
+    /// What looked like rallies in the warm-up, in breaks and after the match.
+    pub outside: &'a [Span],
+    /// Length of the video.
+    pub end_ms: i64,
     pub ball: &'a [Point],
     /// In time order.
     pub players: &'a [Player],
@@ -309,6 +378,62 @@ fn overlap(a: (i64, i64), b: (i64, i64)) -> bool {
     a.0 < b.1 && b.0 < a.1
 }
 
+/// Rallies found again may begin and end a little differently, and what the user
+/// said about one may then fall just past its edge. Who won or served is still
+/// about the nearest rally that counts; a near miss brings back nothing that was
+/// left out. That something is not a rally doesn't follow: that would take a real
+/// one away.
+fn follow(edits: &[Edit], found: &[Span], outside: &[Span]) -> Vec<Edit> {
+    const NEAR_MS: i64 = 5000;
+    let added = edits.iter().filter_map(|e| match *e {
+        Edit::Span { from_ms, to_ms } => Some((from_ms, to_ms)),
+        _ => None,
+    });
+    let counting: Vec<(i64, i64)> = found.iter().map(|s| (s.from_ms, s.to_ms)).chain(added).collect();
+    let left_out = |t: i64| outside.iter().any(|s| (s.from_ms..s.to_ms).contains(&t));
+    let covers = |r: &(i64, i64), t: i64| (r.0..r.1).contains(&t);
+    let spoken_of = |r: &(i64, i64)| edits.iter().any(|e| matches!(e, Edit::Rally { at_ms, .. } if covers(r, *at_ms)));
+    let mut out = edits.to_vec();
+    for edit in &mut out {
+        if let Edit::Rally { at_ms, served, won, void, .. } = edit
+            && (served.is_some() || won.is_some())
+            && *void != Some(true)
+            && !left_out(*at_ms)
+            && !counting.iter().any(|r| covers(r, *at_ms))
+        {
+            let off = |r: &(i64, i64)| (r.0 - *at_ms).max(*at_ms - r.1);
+            let nearest = counting.iter().min_by_key(|r| off(r));
+            if let Some(r) = nearest.filter(|r| off(r) <= NEAR_MS && !spoken_of(r)) {
+                *at_ms = (r.0 + r.1) / 2;
+            }
+        }
+    }
+    out
+}
+
+/// Which of what was found counts, and which doesn't, after what the user said.
+fn counted(found: &[Span], outside: &[Span], edits: &[Edit]) -> (Vec<Span>, Vec<Span>) {
+    let says = |s: &Span, counts: bool| {
+        let middle = (s.from_ms + s.to_ms) / 2;
+        edits.iter().fold(counts, |counts, edit| match *edit {
+            Edit::Period { from_ms, to_ms, counts } if (from_ms..to_ms).contains(&middle) => counts,
+            // Whoever says who won or served a rally says that it is one.
+            Edit::Rally { at_ms, served, won, void, .. }
+                if (s.from_ms..s.to_ms).contains(&at_ms)
+                    && (served.is_some() || won.is_some() || void == Some(false)) =>
+            {
+                true
+            }
+            _ => counts,
+        })
+    };
+    let mut all: Vec<(Span, bool)> = found.iter().map(|s| (*s, says(s, true))).collect();
+    all.extend(outside.iter().map(|s| (*s, says(s, false))));
+    all.sort_by_key(|(s, _)| s.from_ms);
+    let only = |counts: bool| all.iter().filter(|a| a.1 == counts).map(|a| a.0).collect();
+    (only(true), only(false))
+}
+
 /// The stretches to treat as rallies once the user's added ones are in.
 fn spans(found: &[Span], edits: &[Edit]) -> Vec<(Span, bool)> {
     let mut out: Vec<(Span, bool)> = found.iter().map(|&s| (s, false)).collect();
@@ -457,7 +582,9 @@ fn fly(facts: &Facts, ball: &[Point], found: &mut [Touch], side: Side) {
 pub fn assemble(facts: &Facts, edits: &[Edit], rules: &Rules) -> Game {
     let mut rallies = Vec::new();
     let mut evidence = Vec::new();
-    for (span, added) in spans(facts.spans, edits) {
+    let edits = &follow(edits, facts.spans, facts.outside)[..];
+    let (found, outside) = counted(facts.spans, facts.outside, edits);
+    for (span, added) in spans(&found, edits) {
         let (from, to) = (span.from_ms, span.to_ms);
         let ball = between(facts.ball, |p| p.t_ms, from, to);
         let mut found = touches(ball, facts.players, facts.aspect);
@@ -596,7 +723,14 @@ pub fn assemble(facts: &Facts, edits: &[Edit], rules: &Rules) -> Game {
         rally.rotation = d.rotation;
     }
     explain(&mut rallies);
-    Game { rallies }
+    let live: Vec<(i64, i64)> = rallies.iter().filter(|r| !r.void).map(|r| (r.from_ms, r.to_ms)).collect();
+    // One the user has put back by hand is no longer left out.
+    let outside: Vec<Span> = outside
+        .into_iter()
+        .filter(|s| !live.iter().any(|&r| overlap((s.from_ms, s.to_ms), r)))
+        .collect();
+    let periods = Some(periods(&live, &outside, facts.end_ms));
+    Game { rallies, periods, made: MADE, found: None }
 }
 
 #[cfg(test)]
@@ -634,6 +768,8 @@ mod tests {
         let (spans, players, teams) = facts();
         let facts = Facts {
             spans: &spans,
+            outside: &[],
+            end_ms: 30_000,
             ball: &[],
             players: &players,
             teams: &teams,
@@ -702,6 +838,75 @@ mod tests {
     }
 
     #[test]
+    fn a_winner_follows_a_rally_whose_edges_moved() {
+        let said = |at_ms, won, void| Edit::Rally { at_ms, served: None, won, void, why: None };
+        // The rallies are 5 to 9, 15 to 19 and 25 to 29 s.
+        let checked = |edits: &[Edit]| run(edits).rallies.iter().map(|r| r.checked).collect::<Vec<_>>();
+        let ends = run(&[]).rallies[0].to_ms;
+        let moved = run(&[said(ends + 2000, Some(1), None)]);
+        assert_eq!((moved.rallies[0].won, moved.rallies[0].checked), (1, true));
+        // What was said about the rally itself goes first.
+        let both = run(&[said(6000, Some(2), None), said(ends + 2000, Some(1), None)]);
+        assert_eq!(both.rallies[0].won, 2);
+        // Not a rally there says nothing about the one beside it, nor does anything far off.
+        assert_eq!(checked(&[said(ends + 2000, None, Some(true))]), [false; 3]);
+        assert_eq!(checked(&[said(60_000, Some(1), None)]), [false; 3]);
+        // Nor does it bring back something left out that is nearer.
+        let span = |from_ms, to_ms| Span { from_ms, to_ms, sure: 0.9 };
+        let moved = follow(&[said(11_500, Some(1), None)], &[span(5000, 9000)], &[span(12_000, 15_000)]);
+        assert_eq!(moved, [said(7000, Some(1), None)]);
+    }
+
+    #[test]
+    fn a_corrected_match_keeps_its_rallies_when_the_finder_changes() {
+        let span = |from_ms, to_ms| Span { from_ms, to_ms, sure: 0.9 };
+        let edits = [Edit::Span { from_ms: 11_000, to_ms: 13_000 }];
+        let mut game = run(&edits);
+        assert_eq!(game.rallies.len(), 4);
+        let now = Found { spans: vec![span(1000, 2000)], outside: vec![span(5500, 8000), span(40_000, 41_000)], court: "a".into() };
+        // Saved before what was found was kept: all but the one added by hand.
+        let left = game.as_left(&edits, &now).unwrap();
+        assert_eq!(left.spans.iter().map(|s| s.from_ms).collect::<Vec<_>>(), [5000, 15_000, 25_000]);
+        assert_eq!(left.outside, [span(40_000, 41_000)]);
+        // Nothing corrected, so the newer finder has its way.
+        assert_eq!(game.as_left(&[], &now), None);
+        let kept = Found { court: "a".into(), ..left };
+        game.found = Some(kept.clone());
+        assert_eq!(game.as_left(&edits, &now), Some(kept));
+        // Another court means the rallies are looked for again.
+        assert_eq!(game.as_left(&edits, &Found { court: "b".into(), ..now }), None);
+    }
+
+    #[test]
+    fn what_lies_outside_the_match_is_left_out_until_the_user_says_otherwise() {
+        let (spans, players, teams) = facts();
+        let run = |edits: &[Edit]| {
+            let facts = Facts {
+                spans: &spans[1..],
+                outside: &spans[..1],
+                end_ms: 30_000,
+                ball: &[],
+                players: &players,
+                teams: &teams,
+                aspect: 0.5625,
+                camera: None,
+            };
+            let game = assemble(&facts, edits, &Rules::default());
+            let left: Vec<u32> = game.periods.unwrap().iter().map(|p| p.left_out).collect();
+            (game.rallies.iter().map(|r| r.from_ms).collect::<Vec<_>>(), left)
+        };
+        assert_eq!(run(&[]), (vec![15_000, 25_000], vec![1]));
+        let all = Edit::Period { from_ms: 0, to_ms: 15_000, counts: true };
+        assert_eq!(run(std::slice::from_ref(&all)), (vec![5000, 15_000, 25_000], vec![]));
+        // Saying who won a rally says that it is one.
+        let won = Edit::Rally { at_ms: 6000, served: None, won: Some(1), void: None, why: None };
+        assert_eq!(run(&[won.clone()]).0.len(), 3);
+        // The last word counts.
+        let starts = Edit::Period { from_ms: 0, to_ms: 25_000, counts: false };
+        assert_eq!(run(&[won, all, starts]), (vec![25_000], vec![2]));
+    }
+
+    #[test]
     fn a_chosen_player_is_found_again_after_being_renumbered() {
         // One player, who was number 1 when chosen and is 11 now.
         let (_, mut players, _) = facts();
@@ -719,6 +924,8 @@ mod tests {
         let (spans, players, teams) = facts();
         let facts = Facts {
             spans: &spans,
+            outside: &[],
+            end_ms: 30_000,
             ball: &[],
             players: &players,
             teams: &teams,

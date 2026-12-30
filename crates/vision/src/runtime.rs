@@ -6,8 +6,8 @@ use std::sync::{Mutex, OnceLock, PoisonError};
 use anyhow::{Context, Result, anyhow, bail};
 use ort::environment::Environment;
 use ort::ep;
-use ort::session::Session;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::{Session, SessionInputValue};
+use ort::session::builder::{GraphOptimizationLevel, SessionBuilder};
 use ort::value::TensorRef;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +99,31 @@ impl Runtime {
     /// Opens a model. Fails, rather than falling back to the CPU, if the device can't be used,
     /// so that a speed figure is never taken on the wrong hardware.
     pub fn load(&self, model: &Path) -> Result<Session> {
+        self.load_sized(model, &[])
+    }
+
+    /// Opens a model some of whose sizes are left open, by name, for the sizes
+    /// it will be run at. Knowing them, DirectML puts the whole model together
+    /// beforehand, and it runs quicker.
+    pub fn load_sized(&self, model: &Path, sizes: &[(&str, usize)]) -> Result<Session> {
+        let err = |e: &dyn std::fmt::Display| anyhow!("{}: {e}", model.display());
+        let mut b = self.builder(model)?;
+        for &(name, size) in sizes {
+            b = b
+                .with_dimension_override(name, size as i64)
+                .map_err(|e| err(&e))?;
+        }
+        b.commit_from_file(model).map_err(|e| err(&e))
+    }
+
+    /// Opens a model already read into memory from `model`.
+    pub fn load_read(&self, model: &Path, bytes: &[u8]) -> Result<Session> {
+        self.builder(model)?
+            .commit_from_memory(bytes)
+            .map_err(|e| anyhow!("{}: {e}", model.display()))
+    }
+
+    fn builder(&self, model: &Path) -> Result<SessionBuilder> {
         let err = |e: &dyn std::fmt::Display| anyhow!("{}: {e}", model.display());
         let mut b = Session::builder(&self.environment).map_err(|e| err(&e))?;
         b = b
@@ -118,7 +143,7 @@ impl Runtime {
             }
             Device::Cpu => {}
         }
-        b.commit_from_file(model).map_err(|e| err(&e))
+        Ok(b)
     }
 }
 
@@ -150,9 +175,25 @@ pub fn run(
     names: &[&str],
 ) -> Result<Vec<Output>> {
     let input = session.inputs()[0].name().to_string();
-    let shape: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
-    let tensor = TensorRef::from_array_view((shape, data))?;
-    let out = session.run(ort::inputs![input.as_str() => tensor])?;
+    run_with(session, &[(&input, shape, data)], names)
+}
+
+/// A named input, its shape and its numbers.
+pub type Input<'a> = (&'a str, &'a [usize], &'a [f32]);
+
+/// Runs a model with any number of float inputs and returns the named outputs.
+pub fn run_with(session: &mut Session, inputs: &[Input], names: &[&str]) -> Result<Vec<Output>> {
+    let inputs = inputs
+        .iter()
+        .map(|&(name, shape, data)| {
+            let shape: Vec<i64> = shape.iter().map(|&d| d as i64).collect();
+            Ok((
+                name.to_string(),
+                SessionInputValue::from(TensorRef::from_array_view((shape, data))?),
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let out = session.run(inputs)?;
     names
         .iter()
         .map(|n| {

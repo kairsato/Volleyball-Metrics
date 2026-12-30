@@ -2,6 +2,7 @@
 import type { CourtLines } from "./bindings/CourtLines";
 import type { Rally } from "./bindings/Rally";
 import type { Touch } from "./bindings/Touch";
+import { pace } from "./units";
 
 export type Ball = { x: number; y: number; votes: number; estimated: boolean };
 export type Box = { x1: number; y1: number; x2: number; y2: number; person: number; sure: number; filled: boolean; predicted: boolean };
@@ -115,7 +116,7 @@ export function drawActions(
       const action = t.action.replace("_", " ");
       let text = action[0].toUpperCase() + action.slice(1) + (t.sure < 0.5 ? " ?" : "");
       if (t.flight && (t.action === "serve" || t.action === "attack")) {
-        text += ` ≈ ${Math.round(t.flight.speed_mps.mid * 3.6)} km/h`;
+        text += ` ≈ ${pace(t.flight.speed_mps.mid)}`;
       }
       const wide = g.measureText(text).width + 10 * scale;
       const x = Math.min(W - wide, t.x * W + 16 * scale);
@@ -126,6 +127,20 @@ export function drawActions(
       g.fillText(text, x + 5 * scale, y);
     }
   }
+}
+
+/** When the ball is in play, in ms: from the start of a rally to its end. */
+export type Play = [from: number, to: number];
+const ALWAYS: Play = [-Infinity, Infinity];
+
+/**
+ * The rally a moment is in, or none between rallies. As long as it isn't known where they are,
+ * everything counts as one.
+ */
+export function playAt(rallies: Rally[], ms: number, known = rallies.length > 0): Play | null {
+  if (!known) return ALWAYS;
+  const r = rallies.find((r) => !r.void && ms >= r.from_ms && ms <= r.to_ms);
+  return r ? [r.from_ms, r.to_ms] : null;
 }
 
 /**
@@ -139,6 +154,10 @@ export function draw(
   layers: Layers,
   scale: number,
   known: Map<number, Known>,
+  /** Teams whose players aren't boxed. */
+  ignored: (team: number) => boolean = () => false,
+  /** The rally it is in. Outside one the ball isn't drawn, nor where it was before one. */
+  play: Play | null = ALWAYS,
 ) {
   const { width: W, height: H } = g.canvas;
   const now = data.times[index];
@@ -150,7 +169,7 @@ export function draw(
     for (const b of boxesAt(data, index)) {
       const who = known.get(b.person);
       // Once people are told apart, only those playing are marked.
-      if (known.size > 0 && !who?.player) continue;
+      if (known.size > 0 && (!who?.player || ignored(who.team))) continue;
       g.strokeStyle = who ? colour(who) : "#38e1ff";
       const guess = who !== undefined && b.sure < GUESS;
       g.globalAlpha = b.predicted ? 0.55 : 1;
@@ -167,9 +186,9 @@ export function draw(
     g.globalAlpha = 1;
     g.setLineDash([]);
   }
-  if (layers.trail) {
+  if (layers.trail && play) {
     g.fillStyle = "#ffd84d";
-    for (let i = index - 1; i >= 0 && now - data.times[i] <= TRAIL_MS; i--) {
+    for (let i = index - 1; i >= 0 && now - data.times[i] <= TRAIL_MS && data.times[i] >= play[0]; i--) {
       const b = data.balls.get(i);
       if (!b) continue;
       g.globalAlpha = 1 - (now - data.times[i]) / TRAIL_MS;
@@ -179,7 +198,7 @@ export function draw(
     }
     g.globalAlpha = 1;
   }
-  const ball = layers.ball ? data.balls.get(index) : undefined;
+  const ball = layers.ball && play ? data.balls.get(index) : undefined;
   if (ball) {
     g.beginPath();
     g.arc(ball.x * W, ball.y * H, 11 * scale, 0, 7);

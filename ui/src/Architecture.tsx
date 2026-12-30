@@ -31,7 +31,7 @@ function Icon({ name, size = 18 }: { name: keyof typeof ICONS; size?: number }) 
 type Item = { icon: keyof typeof ICONS; name: string; what: string };
 
 const PARTS: (Item & { made: string })[] = [
-  { icon: "window", name: "The window", what: "The screens you use: video, rallies and reports.", made: "React · Tauri · Rust" },
+  { icon: "window", name: "The window", what: "The screens you use: video, rallies and metrics.", made: "React · Tauri · Rust" },
   { icon: "analyser", name: "The analyser", what: "A separate program for the heavy work. If a graphics driver crashes it, the window stays up and starts it again.", made: "Rust · ONNX Runtime" },
   { icon: "library", name: "The library", what: "A folder on this computer holding everything seen in each video.", made: "SQLite · Arrow" },
 ];
@@ -49,13 +49,13 @@ const STAGES: { title: string; steps: Item[] }[] = [
     title: "Understand the match",
     steps: [
       { icon: "court", name: "Place the court", what: "The app detects the court and flags uncertain fits for review. It uses the lines to convert positions into metres." },
-      { icon: "people", name: "Work out who is who", what: "People are followed, sorted into teams and matched to your names, using clothing colours and height. No face recognition." },
+      { icon: "people", name: "Work out who is who", what: "People are followed, sorted into teams and matched to your names, using clothing colours and height. Names are guessed from other matches by face, body and clothes; faces of a team under 18 are never read." },
       { icon: "rally", name: "Find rallies and touches", what: "Serves, actions, score and ball flight come from what was saved, so redoing this takes seconds." },
       { icon: "body", name: "Follow technique", what: "A pose model (RTMPose) follows the joints of whoever played each ball, picture by picture. Receives, sets, attacks and digs are compared with how the skill is done." },
     ],
   },
   {
-    title: "Report",
+    title: "Metrics",
     steps: [{ icon: "figures", name: "Count the figures", what: "Match and season figures are counted from those touches, and each links back to its footage." }],
   },
 ];
@@ -73,7 +73,7 @@ function Heading({ children }: { children: ReactNode }) {
   return <h3 className="mb-2 text-xs font-semibold uppercase tracking-widest text-dim">{children}</h3>;
 }
 
-/** How the app is put together and how a video becomes a report. */
+/** How the app is put together and how a video becomes metrics. */
 export function Architecture({ onClose }: { onClose: () => void }) {
   useEscape(onClose);
   let number = 0;
@@ -113,7 +113,7 @@ export function Architecture({ onClose }: { onClose: () => void }) {
           </section>
 
           <section>
-            <Heading>From video to report</Heading>
+            <Heading>From video to metrics</Heading>
             {STAGES.map((stage) => (
               <div key={stage.title} className="mb-2">
                 <h4 className="mb-2 font-semibold text-accent">{stage.title}</h4>

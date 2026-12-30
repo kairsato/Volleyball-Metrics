@@ -3,12 +3,14 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod export;
 mod game;
 mod jobs;
 mod people;
 mod reconstruction;
 mod report;
 mod season;
+mod setter;
 mod technique;
 
 use std::collections::HashSet;
@@ -19,13 +21,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use tauri::{Manager, State as Shared};
 use ts_rs::TS;
-use vball_analyser::reconstruct::{DEPTH_MODEL, POSE3D_MODEL, SEGMENT_MODEL};
+use vball_analyser::reconstruct::{POSE3D_MODEL, SEGMENT_MODEL};
 use vball_analyser::technique::POSE_MODEL;
 use vball_analyser::{events, find_nvidia, import, interpolate, motion, versions};
 use vball_core::ball::{BALL_POOL, PLAYER_MODEL};
 use vball_core::tracks::POOLED;
 use vball_store::{Entry, Library, Request, Segment, State};
-use vball_vision::manifest::Manifest;
+use vball_vision::manifest::{self, Manifest};
 
 use crate::jobs::Runner;
 
@@ -51,10 +53,10 @@ impl Folders {
     }
 }
 
-/// Folders the user chose. The models are looked for if none was.
+/// What the user chose.
 #[derive(Serialize, Deserialize, Default)]
 struct Settings {
-    models: Option<PathBuf>,
+    /// The folder with NVIDIA's libraries.
     nvidia: Option<PathBuf>,
 }
 
@@ -63,6 +65,8 @@ struct App {
     runner: Mutex<Runner>,
     /// Reads the poses of matches that haven't got them.
     reader: Mutex<technique::Reader>,
+    /// Measures players, to know them again in other matches.
+    players: Mutex<technique::Reader>,
     /// Makes rallies to be shown in 3D.
     builder: Mutex<reconstruction::Builder>,
     settings: Mutex<Settings>,
@@ -77,6 +81,8 @@ struct App {
     worked_out: Mutex<HashSet<i64>>,
     /// Matches already counted towards a team's figures.
     seasons: Mutex<vball_analyser::season::Cache>,
+    /// Writes moments to video files.
+    exporter: export::Exporter,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -101,18 +107,13 @@ fn candidates(env: &str, beside: &str, in_source: &str) -> Vec<PathBuf> {
 impl App {
     fn folders(&self) -> Folders {
         let settings = lock(&self.settings);
-        let models = settings.models.clone().unwrap_or_else(|| {
-            // The app's own folder, ahead of one next to the program. On Windows it is the same
-            // one whichever library is open; elsewhere it is beside the library.
-            let data = std::env::var_os("LOCALAPPDATA")
-                .map(|d| PathBuf::from(d).join("org.vball.analytics"))
-                .or_else(|| self.settings_file.parent()?.parent().map(Path::to_path_buf));
-            let own = data.map_or_else(|| PathBuf::from("models"), |d| d.join("models"));
-            let mut places = candidates("VBALL_MODELS", "models", "models");
-            let after_env = usize::from(std::env::var_os("VBALL_MODELS").is_some());
-            places.insert(after_env.min(places.len()), own.clone());
-            find_models(&places).unwrap_or(own)
-        });
+        // The library's own models, ahead of ones next to the program. A library opened from
+        // somewhere else, as in tests, does without its own and uses the usual library's.
+        let own = self.settings_file.with_file_name("models");
+        let mut places = candidates("VBALL_MODELS", "models", "models");
+        let after_env = usize::from(std::env::var_os("VBALL_MODELS").is_some());
+        places.splice(after_env..after_env, [own.clone()].into_iter().chain(manifest::models_folder()));
+        let models = find_models(&places).unwrap_or(own);
         let chosen = std::env::var_os("VBALL_NVIDIA")
             .map(PathBuf::from)
             .or_else(|| settings.nvidia.clone());
@@ -168,7 +169,7 @@ fn find_models(places: &[PathBuf]) -> Option<PathBuf> {
 
 fn problem(models: &Path) -> Option<String> {
     let Some(missing) = missing(models) else {
-        return Some("No model list here. Choose the folder that holds manifest.toml".into());
+        return Some("The library's models folder has no model list (manifest.toml)".into());
     };
     if !missing.is_empty() {
         return Some(format!("Missing models: {}", missing.join(", ")));
@@ -210,8 +211,14 @@ fn used_for(name: &str) -> Option<&'static str> {
         Some("Finding players")
     } else if name == POSE_MODEL {
         Some("Technique")
-    } else if [DEPTH_MODEL, POSE3D_MODEL, SEGMENT_MODEL].contains(&name) {
+    } else if [POSE3D_MODEL, SEGMENT_MODEL].contains(&name) {
         Some("Reconstruction")
+    } else if vball_vision::motion::MODELS.contains(&name) {
+        Some("How players move")
+    } else if name == "gfpgan-v1.4" {
+        Some("Faces of players built from footage")
+    } else if vball_vision::face::MODELS.contains(&name) {
+        Some("Guessing who players are")
     } else {
         None
     }
@@ -258,20 +265,14 @@ fn check_models(app: Shared<App>) -> Reply<Vec<String>> {
         .collect())
 }
 
-/// Without a path, goes back to the default.
+/// Runs the models with NVIDIA's libraries in this folder or, without one, goes back to the default.
 #[tauri::command(async)]
-fn set_folder(app: Shared<App>, kind: String, path: Option<PathBuf>) -> Reply<()> {
-    let mut settings = lock(&app.settings);
-    match kind.as_str() {
-        "models" => settings.models = path,
-        "nvidia" => {
-            if path.is_some() && find_nvidia(path.as_slice()).is_none() {
-                return Err("NVIDIA's CUDA 13 and cuDNN libraries aren't in that folder".into());
-            }
-            settings.nvidia = path;
-        }
-        _ => return Err("unknown folder".into()),
+fn set_nvidia(app: Shared<App>, path: Option<PathBuf>) -> Reply<()> {
+    if path.is_some() && find_nvidia(path.as_slice()).is_none() {
+        return Err("NVIDIA's CUDA 13 and cuDNN libraries aren't in that folder".into());
     }
+    let mut settings = lock(&app.settings);
+    settings.nvidia = path;
     let text = serde_json::to_vec_pretty(&*settings).map_err(say)?;
     std::fs::write(&app.settings_file, text).map_err(say)
 }
@@ -333,20 +334,40 @@ fn add_videos(handle: tauri::AppHandle, paths: Vec<PathBuf>) -> Reply<Vec<Added>
 fn control(app: Shared<App>, id: i64, action: String) -> Reply<()> {
     let mut runner = lock(&app.runner);
     let mut library = lock(&app.library);
-    let state = library.get(id).map_err(say)?.job.state;
+    let entry = library.get(id).map_err(say)?;
+    let state = entry.job.state;
     let running = state == State::Running;
     match action.as_str() {
         // A running job stops itself at the end of its segment.
         "pause" if running => library.request(id, Some(Request::Pause)),
         "cancel" if running => library.request(id, Some(Request::Cancel)),
-        "pause" => library.set_state(id, State::Paused, None),
-        "cancel" => library.set_state(id, State::Cancelled, None),
+        "pause" if state == State::Queued => library.set_state(id, State::Paused, None),
+        "cancel" if matches!(state, State::Queued | State::Paused) => {
+            library.set_state(id, State::Cancelled, None)
+        }
+        // It finished just before the button was pressed, and stays finished.
+        "pause" | "cancel" => Ok(()),
         "resume" => library
             .request(id, None)
             .and_then(|()| library.set_state(id, State::Queued, None)),
+        "reanalyse" if running || state == State::Queued => return Err("It is already being analysed".into()),
+        // Refused where it couldn't finish, so that what was found before is kept.
+        "reanalyse" => {
+            if !Path::new(&entry.video.path).is_file() {
+                return Err(format!("The video is no longer at {}", entry.video.path));
+            }
+            if let Some(problem) = problem(&app.folders().models) {
+                return Err(format!("Analysis can't run. {problem}"));
+            }
+            lock(&app.reader).forget(id);
+            lock(&app.players).forget(id);
+            lock(&app.builder).forget(id);
+            library.start_over(id)
+        }
         "remove" => {
             runner.kill(id);
             lock(&app.reader).forget(id);
+            lock(&app.players).forget(id);
             lock(&app.builder).forget(id);
             library.remove(id)
         }
@@ -396,8 +417,8 @@ fn segments(app: Shared<App>, id: i64) -> Reply<Vec<Segment>> {
 fn tracks(app: Shared<App>, id: i64, n: u32) -> Reply<tauri::ipc::Response> {
     // The ball and the boxes come from the versions chosen for them.
     let library = people::own_library(&app)?;
-    let choices = versions::choices(&library, id).map_err(say)?;
-    let [their_ball, their_people] = ["ball", "people"].map(|step| choices[step] != versions::ANALYSED);
+    let theirs = |step| versions::is_own(&library, id, step).map(|own| !own).map_err(say);
+    let (their_ball, their_people) = (theirs("ball")?, theirs("people")?);
     let other = if their_ball || their_people {
         versions::active(&library, id).map_err(say)?
     } else {
@@ -539,10 +560,51 @@ fn open_window(app: &tauri::App) -> tauri::Result<()> {
     let mut window = tauri::WebviewWindowBuilder::from_config(app.handle(), config)?;
     #[cfg(all(windows, feature = "testing"))]
     if let Ok(port) = std::env::var("VBALL_TEST_PORT") {
-        // The first switches are the ones the webview gets when nothing is set.
+        // The first switches are the ones the webview gets when nothing is set. The last keeps
+        // it drawing while it is off the screen, and quiet.
         window = window.additional_browser_args(&format!(
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --remote-debugging-port={port}"
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion --remote-debugging-port={port} --mute-audio"
         ));
+        // Out of the way of whoever is using the computer, unless they ask to watch. A place off
+        // every screen is ignored while a window is being made, so it is moved before it is shown,
+        // and showing it the usual way would take the keyboard from them.
+        if std::env::var_os("VBALL_TEST_SHOW").is_none() {
+            let made = window
+                .maximized(false)
+                .focused(false)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()?;
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SetWindowPos(
+                    window: *mut std::ffi::c_void,
+                    after: *mut std::ffi::c_void,
+                    x: i32,
+                    y: i32,
+                    width: i32,
+                    height: i32,
+                    flags: u32,
+                ) -> i32;
+            }
+            const NO_SIZE: u32 = 0x1;
+            const NO_ORDER: u32 = 0x4;
+            const NO_ACTIVATE: u32 = 0x10;
+            const SHOW: u32 = 0x40;
+            // SAFETY: the window was made just above, on this thread.
+            unsafe {
+                SetWindowPos(
+                    made.hwnd()?.0,
+                    std::ptr::null_mut(),
+                    -20000,
+                    -20000,
+                    0,
+                    0,
+                    NO_SIZE | NO_ORDER | NO_ACTIVATE | SHOW,
+                );
+            }
+            return Ok(());
+        }
     }
     window.build()?;
     Ok(())
@@ -555,7 +617,13 @@ fn main() {
         .setup(move |handle| {
             let dir = match std::env::var_os("VBALL_LIBRARY") {
                 Some(d) => PathBuf::from(d),
-                None => handle.path().app_local_data_dir()?.join("library"),
+                None => {
+                    let dir = handle.path().app_local_data_dir()?.join("library");
+                    if let Err(e) = manifest::move_models(&dir) {
+                        eprintln!("the models are still beside the library: {e:#}");
+                    }
+                    dir
+                }
             };
             let library = Library::open(&dir)?;
             Runner::recover(&library)?;
@@ -567,7 +635,8 @@ fn main() {
             handle.manage(App {
                 library: Mutex::new(library),
                 runner: Mutex::new(Runner::default()),
-                reader: Mutex::default(),
+                reader: Mutex::new(technique::Reader::new(technique::Reads::Poses)),
+                players: Mutex::new(technique::Reader::new(technique::Reads::Players)),
                 builder: Mutex::default(),
                 settings: Mutex::new(settings),
                 settings_file,
@@ -577,9 +646,12 @@ fn main() {
                 matches: game::Cache::default(),
                 worked_out: Mutex::default(),
                 seasons: Default::default(),
+                exporter: Default::default(),
             });
             open_window(handle)?;
             let handle = handle.handle().clone();
+            let behind = handle.clone();
+            std::thread::spawn(move || game::catch_up(&behind));
             std::thread::spawn(move || {
                 loop {
                     let app = handle.state::<App>();
@@ -598,6 +670,7 @@ fn main() {
                         }
                         drop(runner);
                         let dir = lock(&app.library).dir().to_path_buf();
+                        lock(&app.players).step(&dir, &folders, now != 0);
                         lock(&app.reader).step(&dir, &folders, now != 0);
                     }
                     let analysing = lock(&app.runner).process_id().is_some();
@@ -612,7 +685,7 @@ fn main() {
             status,
             model_files,
             check_models,
-            set_folder,
+            set_nvidia,
             list_videos,
             add_videos,
             control,
@@ -632,9 +705,15 @@ fn main() {
             game::scene,
             reconstruction::reconstruction,
             reconstruction::reconstruction_progress,
+            reconstruction::reconstruction_ahead,
+            reconstruction::player_views,
             reconstruction::reconstruction_retry,
-            reconstruction::reconstruction_file,
             reconstruction::set_look,
+            setter::setter_study,
+            setter::play_layouts,
+            setter::setter_progress,
+            setter::setter_retry,
+            setter::plays,
             game::court_lines,
             report::version_steps,
             report::choose_step,
@@ -661,20 +740,35 @@ fn main() {
             season::read_table,
             season::forget_player,
             season::match_lines,
+            season::match_line,
             season::match_preview,
             season::set_match_winner,
             season::save_match_info,
+            season::filmed,
+            season::draft_group,
+            season::save_group,
+            season::ungroup,
             season::suggest,
+            season::look_at_players,
             season::name_players,
             season::season_report,
+            season::people_known,
+            season::players,
+            season::career,
             season::export_season,
             season::coach,
-            season::marks,
-            season::save_mark,
-            season::remove_mark,
             season::backup,
             season::restore,
-            season::highlights,
+            export::playlists,
+            export::add_playlist,
+            export::rename_playlist,
+            export::remove_playlist,
+            export::add_to_playlist,
+            export::remove_playlist_item,
+            export::order_playlist,
+            export::start_export,
+            export::export_state,
+            export::stop_export,
             technique::technique,
             technique::technique_progress,
             technique::technique_retry,
@@ -726,6 +820,10 @@ mod tests {
         game::Scene::export_all(&config).unwrap();
         reconstruction::Reconstruction::export_all(&config).unwrap();
         reconstruction::Building::export_all(&config).unwrap();
+        setter::SetterView::export_all(&config).unwrap();
+        setter::PlayItem::export_all(&config).unwrap();
+        vball_analyser::reconstruct::setter::Layouts::export_all(&config).unwrap();
+        vball_analyser::reconstruct::setter::Aim::export_all(&config).unwrap();
         game::CourtLines::export_all(&config).unwrap();
         report::ReportState::export_all(&config).unwrap();
         technique::TechniqueState::export_all(&config).unwrap();
@@ -737,14 +835,22 @@ mod tests {
         vball_analyser::keyframes::Keyframes::export_all(&config).unwrap();
         season::Line::export_all(&config).unwrap();
         season::MatchPreview::export_all(&config).unwrap();
+        vball_analyser::group::Draft::export_all(&config).unwrap();
+        vball_store::Part::export_all(&config).unwrap();
         vball_analyser::season::Season::export_all(&config).unwrap();
+        vball_analyser::career::Players::export_all(&config).unwrap();
+        vball_analyser::career::Career::export_all(&config).unwrap();
         vball_analyser::season::Suggestions::export_all(&config).unwrap();
         vball_analyser::season::Named::export_all(&config).unwrap();
         vball_stats::coach::Coach::export_all(&config).unwrap();
         vball_stats::coach::Choices::export_all(&config).unwrap();
         vball_store::Team::export_all(&config).unwrap();
         vball_store::RosterEntry::export_all(&config).unwrap();
-        vball_store::Mark::export_all(&config).unwrap();
+        vball_store::Playlist::export_all(&config).unwrap();
+        vball_store::Shot::export_all(&config).unwrap();
+        vball_analyser::highlight::ExportOptions::export_all(&config).unwrap();
+        export::Export::export_all(&config).unwrap();
         vball_events::game::Edit::export_all(&config).unwrap();
+        vball_events::period::Period::export_all(&config).unwrap();
     }
 }

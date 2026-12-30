@@ -225,7 +225,7 @@ function Rotation({ data, busy, choices, choose, play }: RotationProps) {
 
           <div className="grid gap-3 sm:grid-cols-2">
             <div>
-              <div className="no-print mb-1 flex items-center gap-2">
+              <div className="no-print mb-1 flex max-w-sm items-center gap-2">
                 <button className="button" aria-label="Previous rotation" onClick={() => setTurn((turn + lineup.order.length - 1) % lineup.order.length)}>◀</button>
                 <span className="mr-auto" role="status">Rotation {(turn % lineup.order.length) + 1} of {lineup.order.length}</span>
                 <button className="button" aria-label="Next rotation" onClick={() => setTurn((turn + 1) % lineup.order.length)}>▶</button>

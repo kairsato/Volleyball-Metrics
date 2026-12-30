@@ -17,15 +17,46 @@ impl Library {
         let file = self.game_file(id);
         std::fs::create_dir_all(file.parent().context("no folder")?)?;
         let part = file.with_extension("part");
-        std::fs::write(&part, json)?;
+        crate::write_through(&part, json.as_bytes())?;
         std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
     }
 
     pub fn game(&self, id: i64) -> Result<Option<String>> {
         match std::fs::read_to_string(self.game_file(id)) {
-            Ok(text) => Ok(Some(text)),
+            Ok(text) => Ok((!crate::blank(&text)).then_some(text)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn sound_file(&self, id: i64) -> PathBuf {
+        self.dir.join("sound").join(id.to_string())
+    }
+
+    /// The tones in the video's sound, which stay the same however often the
+    /// video is analysed.
+    pub fn save_sound(&self, id: i64, tones: &[u8]) -> Result<()> {
+        let file = self.sound_file(id);
+        std::fs::create_dir_all(file.parent().context("no folder")?)?;
+        let part = file.with_extension("part");
+        crate::write_through(&part, tones)?;
+        std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
+    }
+
+    pub fn sound(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        match std::fs::read(self.sound_file(id)) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Whether the match was last put together before its sound was listened to.
+    pub fn sound_is_newer(&self, id: i64) -> bool {
+        let when = |file: PathBuf| std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        match (when(self.sound_file(id)), when(self.game_file(id))) {
+            (Some(sound), Some(game)) => sound > game,
+            _ => false,
         }
     }
 
@@ -46,7 +77,7 @@ impl Library {
         let file = self.ball_file(id);
         std::fs::create_dir_all(file.parent().context("no folder")?)?;
         let part = file.with_extension("part");
-        std::fs::write(&part, bytes)?;
+        crate::write_through(&part, &bytes)?;
         std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
     }
 
@@ -122,12 +153,13 @@ impl Library {
         Ok(())
     }
 
-    /// Takes back the newest correction. False if there is none.
-    pub fn undo_edit(&self, id: i64) -> Result<bool> {
+    /// Takes back a correction, `newer` of them having been made after it.
+    /// False if there is none.
+    pub fn undo_edit(&self, id: i64, newer: usize) -> Result<bool> {
         let gone = self.db.execute(
             "DELETE FROM edits WHERE id =
-             (SELECT id FROM edits WHERE video_id = ?1 ORDER BY id DESC LIMIT 1)",
-            [id],
+             (SELECT id FROM edits WHERE video_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+            params![id, newer as i64],
         )?;
         Ok(gone > 0)
     }

@@ -2,10 +2,18 @@
 
 export type MatchPreview = { 
 /**
- * The result from the score, independent of any result entered by hand.
+ * Who was ahead at the end by the score, whatever was entered by hand.
  */
 winner: number | null, 
 /**
- * Start and end in ms. Empty slots keep the original rally numbers.
+ * Whether a few points counted wrongly would leave the same winner.
+ */
+sure: boolean, 
+/**
+ * Points of teams 1 and 2 in each set.
+ */
+sets: Array<[number, number]>, 
+/**
+ * Start and end in ms, in this video. Empty slots keep the original rally numbers.
  */
 rallies: Array<[number, number] | null>, };

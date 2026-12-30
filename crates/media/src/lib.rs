@@ -106,6 +106,51 @@ pub fn probe(path: &Path) -> Result<VideoInfo> {
     parse_probe(&out.stdout).with_context(|| format!("reading {}", path.display()))
 }
 
+#[derive(Deserialize)]
+struct Tagged {
+    #[serde(default)]
+    format: Tags,
+}
+
+#[derive(Deserialize, Default)]
+struct Tags {
+    #[serde(default)]
+    tags: std::collections::HashMap<String, String>,
+}
+
+/// When a video was filmed, in ms since 1970, if its file says. Some cameras write
+/// down when they started and others when they stopped, so it is only for telling
+/// which of several videos came first.
+pub fn filmed(path: &Path) -> Result<Option<i64>> {
+    let out = program("ffprobe")
+        .args(["-v", "error", "-show_entries", "format_tags=creation_time", "-of", "json"])
+        .arg(path)
+        .output()
+        .context("could not run ffprobe; is FFmpeg installed and on PATH?")?;
+    if !out.status.success() {
+        bail!("ffprobe failed on {}: {}", path.display(), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    let read: Tagged = serde_json::from_slice(&out.stdout)?;
+    Ok(read.format.tags.get("creation_time").and_then(|t| moment(t)))
+}
+
+/// Reads `2026-08-26T09:12:33.000000Z`. Nothing for the dates a camera with no
+/// clock writes: the start of 1904 or 1970.
+fn moment(text: &str) -> Option<i64> {
+    let (day, time) = text.trim_end_matches('Z').split_once('T')?;
+    let mut day = day.splitn(3, '-').map(|n| n.parse::<i64>());
+    let (y, m, d) = (day.next()?.ok()?, day.next()?.ok()?, day.next()?.ok()?);
+    let mut time = time.splitn(3, ':').map(|n| n.parse::<f64>());
+    let (hours, minutes, seconds) = (time.next()?.ok()?, time.next()?.ok()?, time.next()?.ok()?);
+    if y <= 1970 || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days since 1970, with years that start in March so that a leap day ends one.
+    let (year, month) = if m > 2 { (y, m - 3) } else { (y - 1, m + 9) };
+    let days = 365 * year + year / 4 - year / 100 + year / 400 + (153 * month + 2) / 5 + d - 1 - 719_468;
+    Some(days * 86_400_000 + ((hours * 3600.0 + minutes * 60.0 + seconds) * 1000.0).round() as i64)
+}
+
 fn parse_probe(json: &[u8]) -> Result<VideoInfo> {
     let p: ProbeOut = serde_json::from_slice(json)?;
     let s = p.streams.into_iter().next().context("no video stream")?;
@@ -291,6 +336,39 @@ impl Drop for Frames {
     }
 }
 
+/// The whole sound of a video as one channel, `rate` samples a second, keeping
+/// time with the picture. Empty if it has none.
+pub fn sound(path: &Path, rate: usize) -> Result<Vec<i16>> {
+    let mut child = program("ffmpeg")
+        .args(["-v", "error", "-nostdin", "-i"])
+        .arg(path)
+        .args(["-map", "0:a:0?", "-vn", "-ac", "1", "-ar", &rate.to_string()])
+        // A gap in the sound stays a gap.
+        .args(["-af", "aresample=async=1:first_pts=0", "-f", "s16le", "pipe:1"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("could not run ffmpeg; is FFmpeg installed and on PATH?")?;
+    let mut err = child.stderr.take().context("no stderr")?;
+    let said = std::thread::spawn(move || {
+        let mut text = Vec::new();
+        let _ = err.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).trim().to_string()
+    });
+    let mut bytes = Vec::new();
+    child.stdout.take().context("no stdout")?.read_to_end(&mut bytes)?;
+    let done = child.wait()?;
+    let said = said.join().unwrap_or_default();
+    if !done.success() {
+        // A video without sound is an ordinary one.
+        if said.contains("does not contain any stream") || said.contains("matches no streams") {
+            return Ok(Vec::new());
+        }
+        bail!("ffmpeg could not read the sound: {said}");
+    }
+    Ok(bytes.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect())
+}
+
 pub fn decode(path: &Path, span: Span) -> Result<Window> {
     let mut source = frames(
         ffmpeg(
@@ -421,11 +499,43 @@ mod tests {
     }
 
     #[test]
+    fn when_it_was_filmed_is_read_and_a_missing_clock_is_not() {
+        assert_eq!(moment("1970-01-01T00:00:00.000000Z"), None);
+        assert_eq!(moment("1904-01-01T00:00:00Z"), None);
+        assert_eq!(moment("yesterday"), None);
+        assert_eq!(moment("2000-02-29T00:00:00Z"), Some(951_782_400_000));
+        assert_eq!(moment("2026-08-26T09:12:33.500000Z"), Some(1_787_735_553_500));
+    }
+
+    #[test]
     fn timestamps_come_from_showinfo() {
         let log = "[Parsed_showinfo_1 @ 0x1] config in time_base: 1/90000\n\
                    [Parsed_showinfo_1 @ 0x1] n:   0 pts: 900000 pts_time:10      duration: 3000\n\
                    [Parsed_showinfo_1 @ 0x1] n:   1 pts: 903003 pts_time:10.0334 duration: 3000\n";
         assert_eq!(parse_times(log), vec![10_000, 10_033]);
+    }
+
+    #[test]
+    fn a_video_gives_its_sound_or_nothing() {
+        let made = |name: &str, sound: &[&str]| {
+            let file = std::env::temp_dir().join(format!("vball-media-{name}-{}.mp4", std::process::id()));
+            let done = Command::new("ffmpeg")
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=64x36:rate=25:duration=2"])
+                .args(sound)
+                .arg(&file)
+                .status()
+                .unwrap();
+            assert!(done.success());
+            let heard = super::sound(&file, 24_000).unwrap();
+            std::fs::remove_file(&file).ok();
+            heard
+        };
+        assert!(made("silent", &[]).is_empty());
+        let heard = made("tone", &["-f", "lavfi", "-i", "sine=frequency=3000:duration=2", "-ac", "2"]);
+        assert!(heard.len().abs_diff(48_000) < 2400, "{} samples", heard.len());
+        // Once up and once down each turn, over half a second in the middle.
+        let turns = heard[18_000..30_000].windows(2).filter(|w| (w[0] < 0) != (w[1] < 0)).count();
+        assert!(turns.abs_diff(3000) < 30, "{turns} crossings");
     }
 
     /// Decodes a real generated file, so a change in FFmpeg's log format is caught.

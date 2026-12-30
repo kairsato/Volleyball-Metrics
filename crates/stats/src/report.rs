@@ -251,8 +251,8 @@ pub struct PointLine {
     pub score: [u32; 2],
     pub served: u8,
     pub won: u8,
-    /// Team 1's chance of winning the set after this point, from each side's
-    /// side-out rate alone.
+    /// Team 1's chance of winning the set after this point, from the score, who
+    /// serves next and how often the side receiving wins a rally in this match.
     pub chance: Option<f32>,
     /// How far this point moved that chance.
     pub swing: Option<f32>,
@@ -606,7 +606,7 @@ fn team_report(record: &Record, team: u8, usual: &[Option<f32>; 4]) -> TeamRepor
     };
     let blocks = block_points(record, &mine);
     let sets_played = {
-        let mut seen: Vec<(i64, u32)> = record.rallies.iter().map(|r| (r.video, r.set)).collect();
+        let mut seen: Vec<(i64, u32)> = record.rallies.iter().map(|r| (r.game, r.set)).collect();
         seen.sort_unstable();
         seen.dedup();
         seen.len()
@@ -812,11 +812,11 @@ fn point_lines(record: &Record, side_out: [f32; 2]) -> Vec<PointLine> {
             let target = if r.set >= 5 { 15 } else { 25 };
             let chance = (r.won != 0).then(|| set_chance(r.score, r.won, side_out, target));
             let start = match before {
-                Some((video, set, c)) if video == r.video && set == r.set => c,
+                Some((game, set, c)) if game == r.game && set == r.set => c,
                 _ => set_chance([0, 0], if r.served == 2 { 2 } else { 1 }, side_out, target),
             };
             if let Some(c) = chance {
-                before = Some((r.video, r.set, c));
+                before = Some((r.game, r.set, c));
             }
             PointLine {
                 set: r.set,
@@ -904,18 +904,13 @@ pub fn report(record: &Record, loads: &HashMap<u32, Vec<Load>>) -> Report {
             })
         })
         .collect();
-    let side_out = [1u8, 2].map(|t| {
-        teams
-            .iter()
-            .find(|r| r.team == t)
-            .map(|r| {
-                // Pulled towards a usual rate while there is little to go on.
-                (r.side_out.count as f32 + 6.0) / (r.side_out.of as f32 + 10.0)
-            })
-            .unwrap_or(0.6)
-    });
+    // One rate for both sides. With each team's own, which are known only once the
+    // match is over, a set won 25-13 would be said to be won before it began.
+    let received = |of: fn(&Figure) -> u32| teams.iter().map(|t| of(&t.side_out)).sum::<u32>() as f32;
+    // Pulled towards a usual rate while there is little to go on.
+    let side_out = (received(|f| f.count) + 6.0) / (received(|f| f.of) + 10.0);
     let mut out = Report {
-        points: point_lines(record, side_out),
+        points: point_lines(record, [side_out; 2]),
         rallies: record.rallies.len() as u32,
         doubtful: record
             .rallies
@@ -1098,6 +1093,13 @@ mod tests {
         };
         assert!(added(14) > 0.0, "the kill: {}", added(14));
         assert!(added(12) > 0.0, "the block and dig: {}", added(12));
+    }
+
+    #[test]
+    fn neither_team_is_ahead_before_the_first_rally() {
+        let first = &report(&scored(), &HashMap::new()).points[0];
+        let before = first.chance.unwrap() - first.swing.unwrap();
+        assert!((before - 0.5).abs() < 0.05, "{before}");
     }
 
     #[test]

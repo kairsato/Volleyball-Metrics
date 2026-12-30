@@ -5,14 +5,17 @@
 //! them are short, so memory stays flat however long the video is.
 
 mod combine;
+pub mod career;
 pub mod court;
 pub mod events;
 pub mod external;
+pub mod group;
 pub mod highlight;
 pub mod identify;
 pub mod interpolate;
 pub mod keyframes;
 pub mod motion;
+pub mod recognise;
 pub mod reconstruct;
 mod manual;
 pub mod season;
@@ -400,6 +403,21 @@ fn read_technique(library: &Library, id: i64, options: &Options, log: &mut dyn F
     }
 }
 
+/// Measures the players of a team that is known, to know them again.
+fn read_faces(library: &Library, id: i64, options: &Options, log: &mut dyn FnMut(String)) {
+    let from = Instant::now();
+    let nvidia = options.nvidia.clone().unwrap_or_default();
+    let read = recognise::read(library, id, &options.models, &nvidia, options.device, &mut |done, total| {
+        let message = format!("Recognising players ({done} of {total} pictures)");
+        library.set_state(id, State::Running, Some(&message))?;
+        Ok(library.requested(id)?.is_none())
+    });
+    match read {
+        Ok(n) => log(format!("players measured in {n} views in {:.1} s", from.elapsed().as_secs_f64())),
+        Err(e) => log(format!("players not measured: {e:#}")),
+    }
+}
+
 fn stop_for(request: Request) -> Outcome {
     match request {
         Request::Pause => Outcome::Paused,
@@ -560,12 +578,22 @@ fn run_job(
         }
         library.set_state(id, State::Running, Some("Finding rallies"))?;
         let from = Instant::now();
+        // Without its sound a match can still be worked out from the picture.
+        if let Err(e) = events::hear(library, id) {
+            log(format!("the sound couldn't be read: {e:#}"));
+        }
         if let Some(game) = events::work_out(library, id)? {
             log(format!(
                 "{} rallies found in {:.1} s",
                 game.rallies.len(),
                 from.elapsed().as_secs_f64()
             ));
+        }
+        if recognise::available(&options.models) {
+            read_faces(library, id, options, log);
+            if let Some(r) = library.requested(id)? {
+                return Ok(stop_for(r));
+            }
         }
         if technique::available(&options.models) {
             library.set_state(id, State::Running, Some("Reading technique"))?;

@@ -176,19 +176,27 @@ fn print(r: &Report) {
     println!("\nPlayers");
     for p in &r.players {
         let jumps: u32 = p.load.iter().map(|l| l.jumps).sum();
-        let metres: f32 = p.load.iter().map(|l| l.distance_m).sum();
+        // Nothing is known of how a player moved when the touches came from a file.
+        let moved = if p.load.is_empty() {
+            "-".into()
+        } else {
+            format!("{:.0} m", p.load.iter().map(|l| l.distance_m).sum::<f32>())
+        };
         println!(
-            "  {:10} team {}  touches {:3}  attacks {:3}  added {:5.2}  jumps {:3}  moved {:5.0} m",
+            "  {:10} team {}  touches {:3}  attacks {:3}  added {:5.2}  jumps {:3}  moved {:>7}",
             p.name,
             p.team,
             p.touches,
             p.attacking.attempts,
             p.points_added.value.unwrap_or(0.0),
             jumps,
-            metres
+            moved
         );
     }
     println!("\nFindings");
+    if r.insights.is_empty() {
+        println!("  none that the numbers are enough for");
+    }
     for i in &r.insights {
         println!("  team {}: {}", i.team, i.text);
     }

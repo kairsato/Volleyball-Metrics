@@ -25,7 +25,7 @@ impl Library {
         let file = self.technique_dir(id).join(format!("{name}.json"));
         std::fs::create_dir_all(file.parent().context("no folder")?)?;
         let part = file.with_extension("part");
-        std::fs::write(&part, bytes)?;
+        crate::write_through(&part, bytes)?;
         std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
     }
 }

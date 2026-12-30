@@ -18,7 +18,7 @@ impl Library {
         let file = self.external_dir(id).join(name);
         std::fs::create_dir_all(file.parent().context("no folder")?)?;
         let part = file.with_extension("part");
-        std::fs::write(&part, text)?;
+        crate::write_through(&part, text.as_bytes())?;
         std::fs::rename(&part, &file).with_context(|| format!("saving {}", file.display()))
     }
 

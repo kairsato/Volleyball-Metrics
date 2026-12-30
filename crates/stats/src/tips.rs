@@ -82,7 +82,7 @@ fn serving(found: &mut Found, serves: &[&Act], by_rally: &[Vec<&Act>]) {
             n as u32,
             errors.len() as f32 - aces as f32 * 0.5,
             "Get more serves in",
-            format!("{} of {n} serves were missed, against {aces} aces.", errors.len()),
+            format!("{} of {n} serves were missed, against {aces} {}.", errors.len(), if aces == 1 { "ace" } else { "aces" }),
             "Use the same toss and routine every time. Serve 10 in a row into the court before adding pace, then aim at one zone.",
             &errors,
         );
@@ -194,7 +194,7 @@ fn setting(found: &mut Found, sets: &[&Act], by_rally: &[Vec<&Act>]) {
             n as u32,
             (0.2 - efficiency) * n as f32,
             "Give your hitters a better ball",
-            format!("After these sets the attack efficiency was {efficiency:+.2} ({kills} kills and {} lost, from {n}).", lost.len()),
+            format!("After these sets the attack efficiency was {efficiency:+.2} ({kills} {} and {} lost, from {n}).", if kills == 1 { "kill" } else { "kills" }, lost.len()),
             "Set to one spot every time: the same height, half a metre to a metre off the net. Practise from good and poor passes.",
             &lost,
         );
@@ -263,7 +263,7 @@ fn attacking(found: &mut Found, attacks: &[&Act]) {
             n as u32,
             (0.3 - share(kills, n)) * n as f32,
             "Hit with more intent",
-            format!("{kills} kills from {n} attacks: few were lost, but few scored."),
+            format!("{kills} {} from {n} attacks: few were lost, but few scored.", if kills == 1 { "kill" } else { "kills" }),
             "Full approach every time and contact at full reach; aim for the corners and deep seams.",
             attacks,
         );

@@ -105,19 +105,6 @@ threshold = 0.35
 input = [288, 384]
 
 [[model]]
-name = "depth-anything-v2-small"
-kind = "depth-anything"
-role = "depth"
-file = "depth_anything_v2_small.onnx"
-sha256 = "afb6a5c28f3b6bf1618c6e43f02073ef9dfdc70e937502d51603e57b0a1df10c"
-source = "https://huggingface.co/onnx-community/depth-anything-v2-small (Depth Anything V2 Small, DINOv2 encoder)"
-url = "https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx"
-licence = "Apache-2.0"
-training_data = "Synthetic and unlabelled real pictures, as described by the authors"
-pack = "research"
-threshold = 0.0
-
-[[model]]
 name = "rtmw3d-x"
 kind = "rtmw3d"
 role = "pose3d"
@@ -144,3 +131,94 @@ training_data = "ADE20K, which is for research use only"
 pack = "research"
 threshold = 0.0
 input = [512, 512]
+
+[[model]]
+name = "gfpgan-v1.4"
+kind = "gfpgan"
+role = "face"
+file = "gfpgan_v1.4.onnx"
+sha256 = "005257223438734a21ac96de2100b2d56933b29c5ce6b219856e377a98effc9b"
+source = "https://github.com/TencentARC/GFPGAN (GFPGANv1.4.pth), exported with training/export.py"
+licence = "Apache-2.0"
+training_data = "FFHQ (CC BY-NC-SA 4.0), degraded synthetically by the authors"
+pack = "research"
+threshold = 0.0
+
+[[model]]
+name = "gem-x-points"
+kind = "gem-x"
+role = "motion"
+file = "gem_x_points.onnx"
+sha256 = "8d8cdd1e5d8d04f8ec02b85e1d1542fa3df7b128eeb41a43d36246d1ae3e4722"
+source = "https://github.com/NVlabs/GEM-X (vitpose.pth, 77 joints), exported in half precision with training/export.py"
+licence = "NVIDIA Open Model License; its DINOv3 backbone is under Meta's DINOv3 License"
+training_data = "Described by NVIDIA in the model card; see docs/models.md"
+pack = "research"
+threshold = 0.5
+input = [192, 256]
+
+[[model]]
+name = "gem-x-look"
+kind = "gem-x"
+role = "motion"
+file = "gem_x_look.onnx"
+sha256 = "aa9098b5b1cf0abcd9fce65cdbbef34afc8bde24022b087fa2105a386cdae8a9"
+source = "https://github.com/NVlabs/GEM-X (body_s240000.ckpt), exported in half precision with training/export.py"
+licence = "NVIDIA Open Model License; its DINOv3 backbone is under Meta's DINOv3 License"
+training_data = "Described by NVIDIA in the model card; see docs/models.md"
+pack = "research"
+threshold = 0.0
+input = [256, 256]
+
+[[model]]
+name = "gem-x-motion"
+kind = "gem-x"
+role = "motion"
+file = "gem_x_motion.onnx"
+sha256 = "e41a4c3df85457515c9543c8fd129f8ae6fb7c06c06336a3632139afb9d9e81d"
+source = "https://github.com/NVlabs/GEM-X (motion_native77_e774_s292175.ckpt), exported with training/export.py; body proportions from SOMA-X (Apache-2.0)"
+licence = "NVIDIA Open Model License"
+training_data = "Described by NVIDIA in the model card; see docs/models.md"
+pack = "research"
+threshold = 0.0
+
+[[model]]
+name = "yunet-2023mar"
+kind = "yunet"
+role = "recognise"
+file = "face_detection_yunet_2023mar.onnx"
+sha256 = "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4"
+source = "https://huggingface.co/opencv/face_detection_yunet"
+url = "https://huggingface.co/opencv/face_detection_yunet/resolve/3cc26e7f1014a5ee5d74a42acee58bafc9d0a310/face_detection_yunet_2023mar.onnx"
+licence = "MIT"
+training_data = "WIDER FACE"
+pack = "research"
+threshold = 0.75
+input = [640, 640]
+
+[[model]]
+name = "sface-2021dec"
+kind = "sface"
+role = "recognise"
+file = "face_recognition_sface_2021dec.onnx"
+sha256 = "0ba9fbfa01b5270c96627c4ef784da859931e02f04419c829e83484087c34e79"
+source = "https://huggingface.co/opencv/face_recognition_sface"
+url = "https://huggingface.co/opencv/face_recognition_sface/resolve/3d7082438a6e4551e840c9b2bb60b71e8da4b524/face_recognition_sface_2021dec.onnx"
+licence = "Apache-2.0"
+training_data = "Public face recognition sets, as described in the SFace paper; not verified"
+pack = "research"
+threshold = 0.0
+input = [112, 112]
+
+[[model]]
+name = "osnet-ain-x1.0"
+kind = "osnet"
+role = "recognise"
+file = "osnet_ain_x1_0.onnx"
+sha256 = "aa9d6178f12488f60d2ab203e8ce60446a07a5d59cf5692f7179a75502e354fb"
+source = "https://github.com/KaiyangZhou/deep-person-reid, weights from huggingface.co/kaiyangzhou/osnet, exported with training/export.py"
+licence = "MIT"
+training_data = "MSMT17, which is for research use only"
+pack = "research"
+threshold = 0.0
+input = [128, 256]

@@ -32,7 +32,7 @@ pub struct Score {
 }
 
 /// Largest total with each row and column used once (the Hungarian method).
-fn assign(table: &[Vec<i64>]) -> Vec<Option<usize>> {
+pub fn assign(table: &[Vec<i64>]) -> Vec<Option<usize>> {
     let rows = table.len();
     let columns = table.first().map_or(0, Vec::len);
     let n = rows.max(columns);

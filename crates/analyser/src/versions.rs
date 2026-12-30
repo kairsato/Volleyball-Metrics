@@ -393,7 +393,7 @@ fn local_changes(library: &Library, id: i64) -> Result<BTreeMap<&'static str, u3
 /// The step a correction is about.
 fn step_of(edit: &Edit) -> &'static str {
     match edit {
-        Edit::Rally { .. } | Edit::Span { .. } => "rallies",
+        Edit::Rally { .. } | Edit::Span { .. } | Edit::Period { .. } => "rallies",
         Edit::Touch { .. } | Edit::NewTouch { .. } => "actions",
     }
 }
@@ -635,7 +635,9 @@ fn sources<'a>(library: &Library, id: i64, index: &'a Index) -> Result<BTreeMap<
 }
 
 fn can_leave_out(library: &Library, id: i64) -> Result<bool> {
-    Ok(crate::identify::camera(library, id)?.is_some() && !library.segments(id)?.is_empty())
+    Ok(crate::identify::camera(library, id)?.is_some()
+        && !library.segments(id)?.is_empty()
+        && !crate::identify::unfinished(library, id)?)
 }
 
 /// The analysis without the user's changes. Working it out takes some seconds,
@@ -871,6 +873,7 @@ fn mixed(library: &Library, id: i64, index: &Index, sources: &BTreeMap<&str, &st
                     confidence: Some(r.won_sure),
                     source: Some(Source::Manual),
                     why: None,
+                    sure: Some(r.sure),
                 },
             );
             found.voided.push(r.from_ms);
@@ -919,7 +922,7 @@ pub fn takes_back_from_analysis(library: &Library, id: i64) -> Result<bool> {
         .iter()
         .filter_map(|&s| Some(index.layer(s, index.choice(s).strip_prefix(MANUAL)?)?.changes.last()?.made_ms))
         .max();
-    let local = newest_local(library, id)?.filter(|&(step, _)| shows_local_changes(&index, step));
+    let local = newest_local(library, id, &index)?;
     Ok(local.is_some_and(|(_, at)| laid.is_none_or(|made| at > made)))
 }
 
@@ -952,15 +955,18 @@ fn shows_local_changes(index: &Index, step: &str) -> bool {
     index.choice(step).strip_prefix(MANUAL) == Some(ANALYSED)
 }
 
-/// The step of the newest correction to the analysis, and when it was made.
-fn newest_local(library: &Library, id: i64) -> Result<Option<(&'static str, i64)>> {
-    let Some(text) = library.edits(id)?.pop() else {
-        return Ok(None);
-    };
-    let record: serde_json::Value = serde_json::from_str(&text).context("a saved correction is unreadable")?;
-    let made = record["made_ms"].as_i64().unwrap_or(0);
-    let edit: Edit = serde_json::from_value(record).context("a saved correction is unreadable")?;
-    Ok(Some((step_of(&edit), made)))
+/// The newest correction to the analysis that shows as things are read now: how
+/// many newer ones don't, and when it was made.
+fn newest_local(library: &Library, id: i64, index: &Index) -> Result<Option<(usize, i64)>> {
+    for (newer, text) in library.edits(id)?.iter().rev().enumerate() {
+        let record: serde_json::Value = serde_json::from_str(text).context("a saved correction is unreadable")?;
+        let made = record["made_ms"].as_i64().unwrap_or(0);
+        let edit: Edit = serde_json::from_value(record).context("a saved correction is unreadable")?;
+        if shows_local_changes(index, step_of(&edit)) {
+            return Ok(Some((newer, made)));
+        }
+    }
+    Ok(None)
 }
 
 /// Corrections to rallies and touches that can be taken back, as things are read
@@ -989,7 +995,7 @@ pub fn take_back(library: &Library, id: i64) -> Result<bool> {
             Some((made, s, of))
         })
         .max_by_key(|&(made, ..)| made);
-    let local = newest_local(library, id)?.filter(|&(step, _)| shows_local_changes(&index, step));
+    let local = newest_local(library, id, &index)?;
     if let Some((made, step, of)) = laid
         && local.is_none_or(|(_, at)| made >= at)
     {
@@ -998,13 +1004,18 @@ pub fn take_back(library: &Library, id: i64) -> Result<bool> {
         save(library, id, &index)?;
         return Ok(false);
     }
-    Ok(local.is_some() && library.undo_edit(id)?)
+    match local {
+        Some((newer, _)) => library.undo_edit(id, newer),
+        None => Ok(false),
+    }
 }
 
-/// Whether people are read under the analysis's own numbering of them.
-pub fn people_are_own(library: &Library, id: i64) -> Result<bool> {
+/// Whether a step is read from the analysis as it is saved, with the user's
+/// changes if it has any, rather than from what `active` gives. For people, that
+/// is also under the analysis's own numbering of them.
+pub fn is_own(library: &Library, id: i64, step: &str) -> Result<bool> {
     let index = index(library, id)?;
-    Ok(sources(library, id, &index)?["people"] == ANALYSED)
+    Ok(sources(library, id, &index)?[step] == ANALYSED)
 }
 
 /// The numbers under which the people on screen are known where a change to
@@ -1073,6 +1084,8 @@ fn number_of(library: &Library, id: i64, index: &Index, of: &str, who: &Whose) -
         return Ok(person);
     }
     let found = match of {
+        // Being analysed again, so nobody has a number yet.
+        ANALYSED if numbered == 0 => None,
         ANALYSED => crate::identify::saved_person_at(library, id, &who.seen)?,
         ALL => person_at(combined(library, id, index)?.as_ref(), &who.seen).map(person_of),
         version => imported(library, id, version)?.and_then(|x| person_at(&x, &who.seen)).map(person_of),
@@ -1439,7 +1452,7 @@ pub fn game_of(x: &External) -> Game {
                     person: a.player.map_or(0, person_of),
                     side: at.map(|at| if at[1] < 9.0 { Side::Near } else { Side::Far }),
                     from: at,
-                    action: a.action.into(),
+                    action: a.done(),
                     sure: a.confidence.unwrap_or(1.0),
                     flight: None,
                     reach: [None, None],
@@ -1465,7 +1478,7 @@ pub fn game_of(x: &External) -> Game {
             Rally {
                 from_ms: r.from_ms,
                 to_ms: r.to_ms,
-                sure: r.confidence.unwrap_or(1.0),
+                sure: r.sure.or(r.confidence).unwrap_or(1.0),
                 void: x.voided.contains(&r.from_ms),
                 served: d.served,
                 won: d.won,
@@ -1488,7 +1501,7 @@ pub fn game_of(x: &External) -> Game {
             }
         })
         .collect::<Vec<_>>();
-    let mut game = Game { rallies };
+    let mut game = Game { rallies, ..Game::default() };
     vball_events::why::explain(&mut game.rallies);
     game
 }
@@ -1573,7 +1586,7 @@ mod tests {
     use crate::external::{ActionRow, Move, PersonRow, PlayerRow};
 
     fn act(t_ms: i64, action: Move, player: Option<u32>) -> ActionRow {
-        ActionRow { t_ms, action, player, confidence: None, source: None }
+        ActionRow { t_ms, action, player, confidence: None, source: None, free: false }
     }
 
     fn person(id: u32, name: Option<&str>, team: Option<u8>) -> PersonRow {
@@ -1581,7 +1594,7 @@ mod tests {
     }
 
     fn rally(from_ms: i64, to_ms: i64, served: u8, won: u8) -> RallyRow {
-        RallyRow { from_ms, to_ms, served: Some(served), won: Some(won), confidence: None, source: None, why: None }
+        RallyRow { from_ms, to_ms, served: Some(served), won: Some(won), confidence: None, source: None, why: None, sure: None }
     }
 
     fn row(t_ms: i64, id: u32, at: [f32; 2]) -> PlayerRow {
@@ -1628,6 +1641,21 @@ mod tests {
         assert!(g.rallies.iter().all(|r| r.set == 1));
         // Team 1 stands at the near end.
         assert_eq!(g.rallies[0].near_team, 1);
+    }
+
+    #[test]
+    fn free_balls_and_doubtful_rallies_stay_so_beside_another_version() {
+        let mut x = file();
+        x.actions[3].set(Action::FreeBall);
+        (x.rallies[0].sure, x.rallies[0].confidence) = (Some(0.4), Some(0.9));
+        let told = |x: &External| {
+            let r = &game_of(x).rallies[0];
+            (r.touches[3].action, r.sure, r.won_sure)
+        };
+        assert_eq!(told(&x), (Action::FreeBall, 0.4, 0.9));
+        // A file holds an attack and one figure for the rally.
+        let read: External = serde_json::from_str(&serde_json::to_string(&x).unwrap()).unwrap();
+        assert_eq!(told(&read), (Action::Attack, 0.9, 0.9));
     }
 
     #[test]
@@ -1774,6 +1802,17 @@ mod tests {
         assert_eq!(crate::events::edits(&library, id).unwrap(), [winner(2)]);
         assert!(take_back(&library, id).unwrap());
         assert!(crate::events::edits(&library, id).unwrap().is_empty());
+
+        // One to a rally is taken back past a newer one to a touch that isn't shown.
+        let touch = Edit::Touch { at_ms: 1000, person: None, action: None, gone: Some(true), spot: None };
+        assert!(correct(&library, id, &winner(2)).unwrap());
+        assert!(correct(&library, id, &touch).unwrap());
+        choose_step(&library, id, "actions", &one).unwrap();
+        assert_eq!(undoable(&library, id).unwrap(), 1);
+        assert!(takes_back_from_analysis(&library, id).unwrap());
+        assert!(take_back(&library, id).unwrap());
+        assert_eq!(crate::events::edits(&library, id).unwrap(), [touch]);
+        assert_eq!(undoable(&library, id).unwrap(), 0);
         drop(library);
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1787,6 +1826,8 @@ mod tests {
         library.add_edit(id, r#"{"kind":"rally","at_ms":5,"served":null,"won":2,"void":null}"#).unwrap();
         let now = choices(&library, id).unwrap();
         assert_eq!((now["rallies"].as_str(), now["actions"].as_str()), ("manual:analysed", ANALYSED));
+        // Corrected or not, both are read from the analysis.
+        assert!(is_own(&library, id, "rallies").unwrap() && is_own(&library, id, "actions").unwrap());
         // Picking the plain analysis is remembered.
         choose_step(&library, id, "rallies", ANALYSED).unwrap();
         assert_eq!(choices(&library, id).unwrap()["rallies"], ANALYSED);

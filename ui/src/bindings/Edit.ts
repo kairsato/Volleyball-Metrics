@@ -27,4 +27,4 @@ why: Why | null, } | { "kind": "span", from_ms: number, to_ms: number, } | { "ki
  * numbered differently when they are worked out again; this finds
  * the same one.
  */
-spot: [number, number, number, number] | null, } | { "kind": "new_touch", t_ms: number, person: number, action: Action, spot: [number, number, number, number] | null, };
+spot: [number, number, number, number] | null, } | { "kind": "new_touch", t_ms: number, person: number, action: Action, spot: [number, number, number, number] | null, } | { "kind": "period", from_ms: number, to_ms: number, counts: boolean, };

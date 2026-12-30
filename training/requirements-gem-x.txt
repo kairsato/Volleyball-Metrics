@@ -1,0 +1,11 @@
+# Development only: `training/export.py gem-x`, which needs other versions than requirements.txt, so
+# give it an environment of its own. Python 3.12. Install torch first:
+#   pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cu128
+# then these, then GEM-X itself without what it asks for: pip install --no-deps -e training/third_party/GEM-X
+transformers==5.3.0
+omegaconf==2.3.1
+py-soma-x==0.3.3
+warp-lang==1.20.1
+numpy==2.5.5
+onnx==1.24.0
+onnxruntime==1.32.0

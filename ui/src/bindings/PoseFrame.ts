@@ -18,4 +18,10 @@ joints: Array<number>,
  * How sure the model was of the body, 0 to 1; nought for one predicted
  * while they were out of sight.
  */
-sure: number, };
+sure: number, 
+/**
+ * Where their movement was read as a whole: which way each bone is turned
+ * from arms straight out, y up and z ahead, as the first three numbers of
+ * a quaternion in ten-thousandths. See `motion::TURNED` for which bones.
+ */
+turns?: Array<number>, };

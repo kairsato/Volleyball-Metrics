@@ -1,6 +1,8 @@
 //! Score, sets, server and rotation, worked out from who served each rally.
 //! The one rule that does most of the work: whoever serves next won the last.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 /// The numbers that differ between competitions.
@@ -34,23 +36,176 @@ impl Rules {
             .then(|| usize::from(score[1] > score[0]))
     }
 
-    /// Winning team (1 or 2) from the recorded set number and score after each
-    /// rally. A recording can stop part way through a match.
-    pub fn match_winner(&self, rallies: impl IntoIterator<Item = (u32, [u32; 2])>) -> Option<u8> {
-        let mut sets = [0, 0];
-        for (set, score) in rallies {
-            if set != sets[0] + sets[1] + 1 {
-                return None;
+    /// Adds a point to a match, unless it is over. One in several videos may be a
+    /// row of games to time, which goes on however many sets were won.
+    fn point(&self, (mut sets, mut score): Tally, side: usize, goes_on: bool) -> Tally {
+        if !goes_on && sets.iter().any(|&n| n >= self.sets_to_win) {
+            return (sets, score);
+        }
+        score[side] += 1;
+        if let Some(took) = self.set_winner(sets, score) {
+            sets[took] += 1;
+            score = [0, 0];
+        }
+        (sets, score)
+    }
+
+    /// Who was ahead when the recording ended, from who won each rally and how
+    /// sure that is. Games are often played to time, so no set has to be over.
+    pub fn standing(&self, rallies: &[(u8, f32)]) -> Standing {
+        self.standing_over(&[(true, rallies)])
+    }
+
+    /// The same over a match in several videos, each with whether the score goes
+    /// on from the one before. Where it doesn't, whoever was ahead took the set
+    /// that was being played. That is a set played to time, and then so is the
+    /// last one.
+    pub fn standing_over(&self, parts: &[(bool, &[(u8, f32)])]) -> Standing {
+        let mut out = Standing::default();
+        let goes_on = parts.len() > 1;
+        let mut to_time = false;
+        let mut now = Tally::default();
+        // How likely each score is, as any rally may have gone the other way.
+        let mut likely: HashMap<Tally, f64> = HashMap::from([(now, 1.0)]);
+        let close = |likely: HashMap<Tally, f64>| {
+            let mut then = HashMap::with_capacity(likely.len());
+            for (tally, p) in likely {
+                *then.entry(closed(tally)).or_default() += p;
             }
-            if let Some(side) = self.set_winner(sets, score) {
-                sets[side] += 1;
-                if sets[side] == self.sets_to_win {
-                    return Some(side as u8 + 1);
+            then
+        };
+        for (i, &(carries_on, rallies)) in parts.iter().enumerate() {
+            if i > 0 && !carries_on {
+                to_time |= now.1 != [0, 0];
+                now = closed(now);
+                likely = close(likely);
+            }
+            for &(won, sure) in rallies.iter().filter(|r| r.0 == 1 || r.0 == 2) {
+                let side = usize::from(won - 1);
+                let next = self.point(now, side, goes_on);
+                if next != now {
+                    if now.1 == [0, 0] {
+                        out.sets.push([0, 0]);
+                    }
+                    if let Some(set) = out.sets.last_mut() {
+                        set[side] += 1;
+                    }
                 }
+                now = next;
+                let right = if sure >= TOLD { 1.0 } else { f64::from(sure.min(RIGHT)) };
+                let mut then = HashMap::with_capacity(likely.len() * 2);
+                for (tally, p) in likely {
+                    for (side, p) in [(side, p * right), (1 - side, p * (1.0 - right))] {
+                        if p > 1e-9 {
+                            *then.entry(self.point(tally, side, goes_on)).or_default() += p;
+                        }
+                    }
+                }
+                likely = then;
             }
         }
-        None
+        if to_time {
+            now = closed(now);
+            likely = close(likely);
+        }
+        out.winner = ahead(now);
+        let same: f64 = likely.iter().filter(|(t, _)| ahead(**t) == out.winner).map(|(_, p)| p).sum();
+        out.sure = out.winner.is_some() && same >= SURE;
+        // Level in sets played to time: the points decide, which are close then.
+        if out.winner.is_none() && to_time {
+            let points = out.sets.iter().fold([0, 0], |t, s| [t[0] + s[0], t[1] + s[1]]);
+            out.winner = ahead(([0, 0], points));
+        }
+        out
     }
+}
+
+/// A set that stops where it is: whoever is ahead has it, and nobody if level.
+fn closed((mut sets, score): Tally) -> Tally {
+    if let Some(team) = ahead(([0, 0], score)) {
+        sets[usize::from(team) - 1] += 1;
+    }
+    (sets, [0, 0])
+}
+
+/// Counts sets, points and rotations, rally by rally.
+#[derive(Clone, Debug)]
+pub struct Count<'a> {
+    rules: &'a Rules,
+    pub set: u32,
+    pub score: [u32; 2],
+    pub rotation: [u8; 2],
+    sets: [u32; 2],
+}
+
+impl<'a> Count<'a> {
+    pub fn new(rules: &'a Rules) -> Count<'a> {
+        Count { rules, set: 1, score: [0, 0], rotation: [1, 1], sets: [0, 0] }
+    }
+
+    /// Adds a rally that `served` served and `won` won, each 1, 2 or 0 if that
+    /// isn't known. Returns its set, the points after it and the rotations at its
+    /// serve.
+    pub fn rally(&mut self, served: u8, won: u8) -> (u32, [u32; 2], [u8; 2]) {
+        let at_serve = self.rotation;
+        if won != 0 {
+            let w = usize::from(won - 1);
+            self.score[w] += 1;
+            // The receiving team rotates when it wins the right to serve.
+            if served != 0 && served != won {
+                self.rotation[w] = self.rotation[w] % self.rules.positions + 1;
+            }
+        }
+        let out = (self.set, self.score, at_serve);
+        if let Some(side) = self.rules.set_winner(self.sets, self.score) {
+            self.sets[side] += 1;
+            self.next_set();
+        }
+        out
+    }
+
+    /// Starts a new set where another video does, unless one is just starting.
+    pub fn new_set(&mut self) {
+        if self.score != [0, 0] {
+            (self.sets, _) = closed((self.sets, self.score));
+            self.next_set();
+        }
+    }
+
+    fn next_set(&mut self) {
+        self.set += 1;
+        self.score = [0, 0];
+        self.rotation = [1, 1];
+    }
+}
+
+/// Sets, and points in the set being played.
+type Tally = ([u32; 2], [u32; 2]);
+
+/// The team (1 or 2) ahead in sets, or if level in points.
+fn ahead((sets, score): Tally) -> Option<u8> {
+    match sets[0].cmp(&sets[1]).then(score[0].cmp(&score[1])) {
+        std::cmp::Ordering::Greater => Some(1),
+        std::cmp::Ordering::Less => Some(2),
+        std::cmp::Ordering::Equal => None,
+    }
+}
+
+/// Winners read from the picture were right this often on the one match with a
+/// scoreboard to hold them against (26 of 29), whatever they said of themselves.
+const RIGHT: f32 = 0.9;
+/// How likely it has to be that a team won for it to be said outright.
+const SURE: f64 = 0.9;
+
+/// How a match stood when its recording ended.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Standing {
+    /// Points in each set, the last of which may not be over.
+    pub sets: Vec<[u32; 2]>,
+    /// Team 1 or 2, or `None` if they were level.
+    pub winner: Option<u8>,
+    /// Whether a few points counted wrongly would leave the same winner.
+    pub sure: bool,
 }
 
 /// What is known about one rally.
@@ -130,47 +285,18 @@ pub fn decide(evidence: &[Evidence], rules: &Rules) -> Vec<Decided> {
         };
         evidence.len()
     ];
-    let mut set = 1u32;
-    let mut score = [0u32; 2];
-    let mut sets = [0u32; 2];
-    let mut rotation = [1u8; 2];
+    let mut count = Count::new(rules);
     let mut n = 0;
     for i in 0..evidence.len() {
         if evidence[i].void {
-            out[i] = Decided {
-                set,
-                score,
-                rotation,
-                ..out[i]
-            };
+            out[i] = Decided { set: count.set, score: count.score, rotation: count.rotation, ..out[i] };
             continue;
         }
         let (winner, sure) = won[n];
         let server = served[n];
         n += 1;
-        let at_serve = rotation;
-        if winner != 0 {
-            let w = usize::from(winner - 1);
-            score[w] += 1;
-            // The receiving team rotates when it wins the right to serve.
-            if server != 0 && server != winner {
-                rotation[w] = rotation[w] % rules.positions + 1;
-            }
-        }
-        out[i] = Decided {
-            served: server,
-            won: winner,
-            sure,
-            set,
-            score,
-            rotation: at_serve,
-        };
-        if let Some(side) = rules.set_winner(sets, score) {
-            sets[side] += 1;
-            set += 1;
-            score = [0, 0];
-            rotation = [1, 1];
-        }
+        let (set, score, rotation) = count.rally(server, winner);
+        out[i] = Decided { served: server, won: winner, sure, set, score, rotation };
     }
     out
 }
@@ -180,23 +306,76 @@ mod tests {
     use super::*;
     use crate::sample::Rng;
 
+    /// Rallies giving this many points to each team, a set at a time, the loser's first.
+    fn sets(scores: &[[u32; 2]], sure: f32) -> Vec<(u8, f32)> {
+        let mut out = Vec::new();
+        for s in scores {
+            let (low, high) = if s[0] < s[1] { (0, 1) } else { (1, 0) };
+            out.extend((0..s[low]).map(|_| (low as u8 + 1, sure)));
+            out.extend((0..s[high]).map(|_| (high as u8 + 1, sure)));
+        }
+        out
+    }
+
     #[test]
-    fn match_result_needs_enough_complete_sets() {
+    fn whoever_is_ahead_when_the_recording_ends_has_won() {
         let rules = Rules::default();
-        let mut scores = vec![(1, [25, 10]), (2, [22, 25]), (3, [25, 21]), (4, [25, 24])];
-        assert_eq!(rules.match_winner(scores.iter().copied()), None);
-        assert_eq!(
-            rules.match_winner(scores.iter().copied().chain([(4, [26, 24])])),
-            Some(1)
-        );
-        scores.extend([(4, [25, 27]), (5, [14, 15])]);
-        assert_eq!(rules.match_winner(scores.iter().copied()), None);
-        scores.push((5, [14, 16]));
-        assert_eq!(rules.match_winner(scores), Some(2));
-        assert_eq!(
-            rules.match_winner([(1, [25, 20]), (3, [25, 20]), (4, [25, 20])]),
-            None
-        );
+        let of = |scores: &[[u32; 2]]| rules.standing(&sets(scores, 0.99));
+        // A game to time, well ahead and barely ahead.
+        assert_eq!(of(&[[22, 13]]), Standing { sets: vec![[22, 13]], winner: Some(1), sure: true });
+        assert_eq!(of(&[[18, 20]]), Standing { sets: vec![[18, 20]], winner: Some(2), sure: false });
+        // Sets count before points.
+        let got = of(&[[8, 25], [6, 2]]);
+        assert_eq!((got.sets, got.winner), (vec![[8, 25], [6, 2]], Some(2)));
+        // One set each: the third decides, and two points are easily miscounted.
+        let got = of(&[[25, 21], [19, 25], [14, 12]]);
+        assert_eq!((got.winner, got.sure), (Some(1), false));
+        assert_eq!(of(&[[10, 10]]).winner, None);
+        assert_eq!(rules.standing(&[]), Standing::default());
+        // What the user said isn't doubted, and a rally nobody won counts for nobody.
+        let mut told = sets(&[[18, 20]], 1.0);
+        told.push((0, 0.0));
+        assert_eq!(rules.standing(&told), Standing { sets: vec![[18, 20]], winner: Some(2), sure: true });
+        // Nothing after the third set won counts.
+        let got = of(&[[25, 3], [25, 4], [25, 5], [0, 9]]);
+        assert_eq!((got.sets.len(), got.winner, got.sure), (3, Some(1), true));
+    }
+
+    #[test]
+    fn a_match_in_several_videos_is_counted_through() {
+        let rules = Rules::default();
+        let of = |parts: &[(bool, &[[u32; 2]])]| {
+            let rallies: Vec<_> = parts.iter().map(|p| (p.0, sets(p.1, 0.99))).collect();
+            rules.standing_over(&rallies.iter().map(|p| (p.0, p.1.as_slice())).collect::<Vec<_>>())
+        };
+        // Three games to time: the last counts as a set too, and points alone don't decide.
+        let got = of(&[(false, &[[22, 13]]), (false, &[[18, 20]]), (false, &[[19, 21]])]);
+        assert_eq!((got.sets, got.winner), (vec![[22, 13], [18, 20], [19, 21]], Some(2)));
+        // One each, so the points do, and nobody is sure of it.
+        let got = of(&[(false, &[[22, 13]]), (false, &[[18, 24]])]);
+        assert_eq!((got.winner, got.sure), (Some(1), false));
+        // A set in two videos is one set, and it ends as it would in one.
+        let got = of(&[(false, &[[8, 12]]), (true, &[[17, 3], [4, 9]])]);
+        assert_eq!((got.sets, got.winner), (vec![[25, 15], [4, 9]], Some(1)));
+        // Video that ends with a set doesn't leave an empty one behind.
+        let got = of(&[(false, &[[25, 9]]), (false, &[[25, 11]]), (false, &[])]);
+        assert_eq!((got.sets.len(), got.winner, got.sure), (2, Some(1), true));
+        // A row of games goes on after three are won.
+        let got = of(&[(false, &[[25, 3], [25, 4]]), (false, &[[25, 5], [9, 25], [8, 25]])]);
+        assert_eq!((got.sets.len(), got.winner), (5, Some(1)));
+        assert_eq!(of(&[(false, &[[19, 19]]), (false, &[[6, 6]])]).winner, None);
+
+        let mut count = Count::new(&rules);
+        for _ in 0..3 {
+            count.rally(1, 1);
+        }
+        assert_eq!(count.rally(1, 2), (1, [3, 1], [1, 1]));
+        count.new_set();
+        assert_eq!(count.rally(2, 1), (2, [1, 0], [1, 1]));
+        assert_eq!(count.rotation, [2, 1]);
+        count.new_set();
+        count.new_set();
+        assert_eq!((count.set, count.score, count.sets), (3, [0, 0], [2, 0]));
     }
 
     /// Plays generated rallies by the rules and records what a perfect watcher

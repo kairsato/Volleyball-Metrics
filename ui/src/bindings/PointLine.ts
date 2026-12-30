@@ -6,8 +6,8 @@ import type { Clip } from "./Clip";
  */
 export type PointLine = { set: number, score: [number, number], served: number, won: number, 
 /**
- * Team 1's chance of winning the set after this point, from each side's
- * side-out rate alone.
+ * Team 1's chance of winning the set after this point, from the score, who
+ * serves next and how often the side receiving wins a rally in this match.
  */
 chance: number | null, 
 /**

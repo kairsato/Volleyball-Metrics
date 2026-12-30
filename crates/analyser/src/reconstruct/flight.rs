@@ -12,7 +12,7 @@ use vball_geometry::Camera;
 pub const G: f64 = 9.81;
 pub const RADIUS: f64 = 0.105;
 /// Drag per metre of a volleyball at ordinary speeds, and how far it may be off.
-const DRAG: f64 = 0.022;
+pub(crate) const DRAG: f64 = 0.022;
 const DRAG_SPREAD: f64 = 0.006;
 /// How hard spin may push the ball across, along and down, metres a second
 /// squared.

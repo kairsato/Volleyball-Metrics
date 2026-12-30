@@ -7,6 +7,7 @@ import type { SetChoice } from "./bindings/SetChoice";
 import type { Stand } from "./bindings/Stand";
 import type { TeamReport } from "./bindings/TeamReport";
 import { useTeamName } from "./teams";
+import { distance } from "./units";
 
 /** Plays the moments behind a number or a mark. */
 export type Play = (title: string, clips: Clip[]) => void;
@@ -97,7 +98,7 @@ export function ScoreLine({ points, set, play }: { points: PointLine[]; set: num
     <Graph
       title={`Set ${set}: ${teamName(1)}'s chance of winning it`}
       events={`${line.length} rallies · ${last.score[0]}–${last.score[1]}`}
-      note="Worked out from each team's share of rallies won while receiving. The three biggest swings are marked."
+      note="Worked out from the score and who serves next, as if the teams were equally good. The three biggest swings are marked."
       table={<Table head={["Rally", "Score", "Point", teamName(1)]} rows={line.map((p, i) => [i + 1, `${p.score[0]}–${p.score[1]}`, p.won ? teamName(p.won) : "?", pct(p.chance)])} />}
     >
       <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`Set ${set} score line`}>
@@ -186,7 +187,7 @@ export function CourtMap({ team, paths, serve, name, play, title }: { team: numb
       title={title ?? `${teamName(team)}: ${what}s`}
       events={`${paths.length} with a landing place`}
       note={`Playing up the page. ${serve ? "A number is the pass rating the serve drew, 0 to 3. " : ""}Places are estimated.`}
-      table={<Table head={["Player", "Result", "Across", "Along"]} rows={paths.map((p) => [name(p.player), outcome(p.result, serve).label, `${p.to[0].toFixed(1)} m`, `${p.to[1].toFixed(1)} m`])} />}
+      table={<Table head={["Player", "Result", "Across", "Along"]} rows={paths.map((p) => [name(p.player), outcome(p.result, serve).label, distance(p.to[0]), distance(p.to[1])])} />}
     >
       {paths.length === 0 ? (
         <p className="text-sm text-dim">No {what} has a known landing place.</p>
@@ -237,7 +238,7 @@ export function DefenceMap({ team, stands, name, play, title }: { team: number; 
       title={title ?? `${teamName(team)}: defence`}
       events={`${attacks} attacks faced`}
       note="The net is at the top. A small dot is one player at one attack; a numbered dot is where that player stood on average."
-      table={<Table head={["Player", "Attacks", "From the left", "From the net"]} rows={average.map((a) => [name(a.player), a.n, `${a.x.toFixed(1)} m`, `${(a.y - 9).toFixed(1)} m`])} />}
+      table={<Table head={["Player", "Attacks", "From the left", "From the net"]} rows={average.map((a) => [name(a.player), a.n, distance(a.x), distance(a.y - 9)])} />}
     >
       {mine.length === 0 ? (
         <p className="text-sm text-dim">No positions at attacks yet.</p>
@@ -354,36 +355,6 @@ export function Setting({ team, sets, name, play, title }: { team: number; sets:
           </table>
         </div>
       )}
-    </Graph>
-  );
-}
-
-/** Side-out and break points in each of the six rotations. */
-export function Rotations({ report, play }: { report: TeamReport; play: Play }) {
-  const teamName = useTeamName();
-  return (
-    <Graph
-      title={`${teamName(report.team)}: rotations`}
-      events={`${report.rotations.reduce((n, r) => n + r.side_out.of + r.break_point.of, 0)} rallies`}
-      note="Rotations are counted from the changes of serve, taking nobody to have been substituted."
-    >
-      <div className="grid grid-cols-3 gap-0.5">
-        {report.rotations.map((r) => (
-          <div key={r.rotation} className="rounded p-2 text-xs" style={{ background: `color-mix(in srgb, ${colour(report.team)} ${Math.round(8 + 30 * (r.side_out.value ?? 0))}%, transparent)` }}>
-            <p className="font-semibold">Rotation {r.rotation}</p>
-            {([["Side-out", r.side_out], ["Break", r.break_point]] as const).map(([label, f]) => (
-              <button
-                key={label}
-                className="block cursor-pointer text-left disabled:cursor-default"
-                disabled={f.of === 0}
-                onClick={() => play(`${teamName(report.team)} rotation ${r.rotation}, ${label.toLowerCase()}`, [...f.clips, ...f.rest])}
-              >
-                {label} <strong>{pct(f.value)}</strong> <span className="text-dim">{f.count}/{f.of}</span>
-              </button>
-            ))}
-          </div>
-        ))}
-      </div>
     </Graph>
   );
 }

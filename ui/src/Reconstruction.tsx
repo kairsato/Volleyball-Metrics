@@ -2,33 +2,55 @@
 // everyone as they moved, and the ball. Watch it from where the camera stood,
 // from anywhere, or from a player's eyes.
 
+import * as Slider from "@radix-ui/react-slider";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Color, SRGBColorSpace } from "three";
+import { ACTIONS } from "./actionFilter";
 import { api } from "./api";
+import type { Lens } from "./bindings/Lens";
 import type { Building } from "./bindings/Building";
 import type { Looks } from "./bindings/Looks";
 import type { Person } from "./bindings/Person";
 import type { Rally } from "./bindings/Rally";
 import type { Reconstruction as Data } from "./bindings/Reconstruction";
+import { MoveHint, Score, Toggle, Tool } from "./controls";
 import { clock } from "./format";
-import { TEAM_COLOURS, useTeamName } from "./teams";
+import { Icon, type IconName } from "./icons";
+import { Mark, scoreAt } from "./Rallies";
+import { steers, useSteered } from "./steer";
+import { TEAM_COLOURS, TeamSides, useIgnored, useTeamName } from "./teams";
 import { BODIES, DEFAULT_BODY } from "./reconstruction/avatars";
-import { pictures } from "./reconstruction/scenery";
+import { capture, hallLight, type Capture, type Light } from "./reconstruction/fit";
 import { world, type Member, type Options, type View } from "./reconstruction/world";
 
 type Props = {
-  id: number; fps: number; now: number; rallies: Rally[]; people: Person[];
+  id: number; name: string; fps: number; now: number; rallies: Rally[]; people: Person[];
+  /** For one of several videos of a match: when it starts on the whole timeline in ms, the rallies before it, and the set and score then. */
+  from?: { ms: number; rallies: number; score: [number, number[]] };
+  /** Goes on to the video before or after, where there is one with rallies. */
+  back?: () => void;
+  onward?: () => void;
   onClose: (ms: number) => void;
 };
 
-const VIEWS: [View, string, string][] = [
-  ["filmed", "As filmed", "From where the camera stood"],
-  ["free", "Free look", "Move anywhere: drag to look, WASD to move"],
-  ["first", "First person", "See the rally through a player's eyes"],
-  ["sideline", "Sideline", "From the other side of the court"],
-  ["end", "End line", "From behind one end"],
-  ["above", "Above", "From overhead"],
+const ALONE: NonNullable<Props["from"]> = { ms: 0, rallies: 0, score: [1, [0, 0]] };
+
+const VIEWS: [View, string, IconName, string][] = [
+  ["filmed", "As filmed", "camera", "From where the camera stood"],
+  ["free", "Free look", "move", "Move anywhere: click the view, then W A S D, Space and Ctrl, with Shift to go faster"],
+  ["orbit", "Fly around", "orbit", "Circle the court like a plane: drag to take over"],
+  ["first", "First person", "eye", "See the rally through a player's eyes"],
+  ["sideline", "Sideline", "sideline", "From the other side of the court"],
+  ["end", "End line", "endline", "From behind one end"],
+  ["above", "Above", "court", "From overhead"],
 ];
+const SPEEDS = [0.1, 0.25, 0.5, 1, 1.5, 2];
+/** The score doesn't say which side each team is on, as that depends on where it is seen from. */
+const NO_SIDES = ["", ""];
+
+type Panel = "rallies" | "actions" | "players" | "bodies";
+const PANELS: [Panel, string][] = [["rallies", "Rallies"], ["actions", "Actions"], ["players", "Players"], ["bodies", "Bodies"]];
+const actionName = (action: string) => ACTIONS.find(([a]) => a === action)?.[1] ?? action;
 
 /** A kit colour as seen in the video. Pale greys are lifted towards white, as
  * the eye reads a white shirt there though the picture has it grey. */
@@ -42,8 +64,16 @@ function paint(colour: [number, number, number] | null, otherwise: string) {
 /** Players nobody is named on are numbered from here by the analyser. */
 const UNNAMED = 10000;
 
-export default function Reconstruction({ id, fps, now, rallies, people, onClose }: Props) {
-  const [live] = useState(() => rallies.map((r, i) => ({ ...r, number: i + 1 })).filter(r => !r.void && r.to_ms > r.from_ms));
+// The light on the players in this hall, from everyone's kit and the floor.
+function lightOf(data: Data) {
+  const kits = (data.bodies?.people ?? []).flatMap(p => [p.shirt, p.shorts]).filter(c => c != null);
+  return hallLight(kits, data.hall?.floor_colour);
+}
+
+export default function Reconstruction({ id, name, fps, now, rallies, people, from = ALONE, back, onward, onClose }: Props) {
+  /** A time in this video, as the whole match has it. */
+  const at = (ms: number, exact = false) => clock((from.ms + ms) / 1000, exact);
+  const [live] = useState(() => rallies.map((r, i) => ({ ...r, number: from.rallies + i + 1 })).filter(r => !r.void && r.to_ms > r.from_ms));
   const [index, setIndex] = useState(() => {
     const i = live.findIndex(r => now < r.to_ms);
     return i < 0 ? live.length - 1 : i;
@@ -60,21 +90,57 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
   const [failure, setFailure] = useState("");
   const [reload, setReload] = useState(0);
   const [loading, setLoading] = useState(0);
-  const [hallLoading, setHallLoading] = useState(false);
   const [graphics, setGraphics] = useState(true);
   const [view, setView] = useState<View>("filmed");
   const [follow, setFollow] = useState<number | null>(null);
-  const [selected, setSelected] = useState<number | null>(null);
+  const [clicked, setSelected] = useState<number | null>(null);
+  const [choice, setChoice] = useState<{ person: number; lens: Lens; light?: Light } | null>(null);
+  const matched = choice?.person ?? null;
+  const [fit, setFit] = useState<{ recording?: Capture; error?: string; status?: string }>({});
   const [options, setOptions] = useState<Options>({ names: false, trail: false, eyes: true });
   const [video, setVideo] = useState(false);
   const [source, setSource] = useState<string | null>(null);
-  const [dressing, setDressing] = useState(false);
+  const captures = useMemo(() => new Map<number, Capture>(), [id]);
+  const [panel, setPanel] = useState<Panel | null>("rallies");
+  /** The panel to bring back when the side is opened again. */
+  const lastPanel = useRef<Panel>("rallies");
+  if (panel) lastPanel.current = panel;
+  const [score, setScore] = useState(true);
+  /** The view, once clicked, until somewhere else is: only then do the keys move it. */
+  const [steered, setSteered] = useSteered();
+  const root = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLOListElement>(null);
   const [outOfSight, setOutOfSight] = useState(false);
   const canvas = useRef<HTMLCanvasElement>(null);
   const film = useRef<HTMLVideoElement>(null);
   const scene = useRef<ReturnType<typeof world> | null>(null);
   const team = useTeamName();
+  const { ignored } = useIgnored();
 
+  const subject = data?.bodies?.people.find(b => b.person === matched);
+  useEffect(() => {
+    if (!choice) return;
+    const { person, lens, light } = choice;
+    const cached = captures.get(person);
+    if (cached) return setFit({ recording: cached });
+    const request = new AbortController();
+    setFit({ status: "Looking for clear views across the full match…" });
+    api.playerViews(id, person, light?.white)
+      .then(async scan => {
+        if (request.signal.aborted) return;
+        const recording = await capture(scan, lens, request.signal,
+          (i, n) => setFit({ status: `Measuring the player in frame ${i} of ${n}…` }), { light });
+        if (request.signal.aborted) return;
+        captures.set(person, recording);
+        setFit({ recording });
+      })
+      .catch(error => {
+        if (!request.signal.aborted) setFit({ error: String(error) });
+      });
+    return () => request.abort();
+  }, [choice, id, captures]);
+
+  /** Everyone drawn. An ignored team's players have no name, as nothing is to point them out. */
   const members = useMemo(() => {
     const names = new Map(people.map(p => [p.id, p]));
     const who = new Map((data?.who ?? []).map(w => [w.person, w]));
@@ -89,18 +155,24 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
       return {
         person: body.person,
         team: side,
-        name: seen?.name || known?.name || (body.person >= UNNAMED ? "Unnamed " + ++unnamed : "Player " + body.person),
+        name: ignored(side) ? "" : seen?.name || known?.name || (body.person >= UNNAMED ? "Unnamed " + ++unnamed : "Player " + body.person),
         tint,
         height: body.height,
         look: looks.people[body.person] ?? looks.everyone ?? DEFAULT_BODY,
-        kit: { shirt: paint(body.shirt, tint), shorts: paint(body.shorts, "#1d222b"), hair: paint(body.hair, "#2a1d14") },
+        kit: {
+          shirt: paint(body.shirt, tint), shorts: paint(body.shorts, "#1d222b"), hair: paint(body.hair, "#2a1d14"),
+        },
+        recording: subject !== body ? undefined : fit.recording ?? null,
       };
     }).sort((a, b) => a.team - b.team || a.name.localeCompare(b.name, undefined, { numeric: true }));
-  }, [data, looks, people, rally]);
-  const followed = members.find(m => m.person === follow);
+  }, [data, looks, people, rally, fit.recording, subject, ignored(1), ignored(2)]);
+  /** Those who can be listed and picked. */
+  const listed = members.filter(m => !ignored(m.team));
+  const selected = listed.some(m => m.person === clicked) ? clicked : null;
+  const followed = listed.find(m => m.person === follow);
   const shown = view === "first" && !followed ? "free" : view;
 
-  const focus = () => canvas.current?.focus({ preventScroll: true });
+  const focus = () => root.current?.focus({ preventScroll: true });
   function seek(time: number) {
     cursor.current = Math.min(end - 1, Math.max(start, time));
     setMs(cursor.current);
@@ -124,14 +196,24 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
     if (next === "first") {
       // Otherwise whoever played the ball first: the first in the list can be a bystander seen for a
       // moment, and the view would sit still.
-      const toucher = data?.touches.find(t => members.some(m => m.person === t.person))?.person;
-      const person = followed?.person ?? selected ?? toucher ?? members[0]?.person;
+      const toucher = data?.touches.find(t => listed.some(m => m.person === t.person))?.person;
+      const person = selected ?? followed?.person ?? toucher ?? listed[0]?.person;
       if (person == null) return;
       setFollow(person);
       setSelected(person);
     }
     setView(next);
     focus();
+  }
+  /** Picks a player out, and in first person looks through their eyes. */
+  function pickOut(person: number) {
+    setSelected(person);
+    if (shown === "first") setFollow(person);
+  }
+  function seeAs(person: number) {
+    setSelected(person);
+    setFollow(person);
+    setView("first");
   }
   function step(n: number) {
     seek(cursor.current + n * 1000 / (fps || 30));
@@ -185,6 +267,8 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
         setProgress(next);
         if (next.failed) setFailure(next.failed);
         else if (!next.building) return setReload(n => n + 1);
+        // The hall is made first: show it while the players are read.
+        else if (next.stage === "bodies" && !data?.hall) return setReload(n => n + 1);
         if (next.building) timer = window.setTimeout(ask, 600);
       } catch (error) {
         if (active) setFailure(String(error));
@@ -200,20 +284,16 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
     scene.current?.setRally(data.bodies?.people ?? [], data.ball);
   }, [data]);
 
+  // Once this rally is ready, have the next made while this one is watched.
+  const following = live[index + 1];
+  useEffect(() => {
+    if (!data?.bodies || data.building || data.problem || !following) return;
+    api.reconstructionAhead(id, following.from_ms, following.to_ms).catch(() => {});
+  }, [data, id, following]);
+
   const stamp = data?.hall?.stamp;
   useEffect(() => {
-    const hall = data?.hall;
-    if (!hall) {
-      if (data) scene.current?.setHall(null, null);
-      return;
-    }
-    let active = true;
-    setHallLoading(true);
-    pictures(hall, name => api.reconstructionFile(id, name))
-      .then(seen => { if (active) scene.current?.setHall(hall, seen); })
-      .catch(error => { if (active) setFailure(String(error)); })
-      .finally(() => { if (active) setHallLoading(false); });
-    return () => { active = false; };
+    if (data) scene.current?.setHall(data.hall);
     // The hall only changes when made again, which changes its stamp.
   }, [id, stamp, !data]);
 
@@ -222,8 +302,13 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
   useEffect(() => { scene.current?.select(selected); }, [selected]);
   useEffect(() => { scene.current?.view(shown, shown === "first" ? follow : null); }, [shown, follow]);
 
+  useEffect(() => { scene.current?.steer(steered === "view"); }, [steered]);
   useEffect(() => {
-    let last = performance.now(), request = 0;
+    list.current?.querySelector('[aria-current="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [panel, index, selected]);
+
+  useEffect(() => {
+    let last = performance.now(), told = 0, request = 0;
     function frame(t: number) {
       const dt = Math.max(0, t - last);
       last = t;
@@ -234,7 +319,11 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
           else { next = end - 1; setPlaying(false); }
         }
         cursor.current = next;
-        setMs(next);
+        // The page around the view needn't be redrawn as often as a fast screen is.
+        if (t - told > 15) {
+          told = t;
+          setMs(next);
+        }
       }
       const state = scene.current?.frame(cursor.current, dt / 1000, playing);
       if (state) setOutOfSight(state.lost);
@@ -253,12 +342,15 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
       request = requestAnimationFrame(frame);
     }
     request = requestAnimationFrame(frame);
-    return () => cancelAnimationFrame(request);
+    return () => {
+      cancelAnimationFrame(request);
+      setMs(cursor.current);
+    };
   }, [playing, loop, speed, start, end]);
 
   /** The nearest moment the followed player is in view. */
-  function sighting() {
-    const frames = data?.bodies?.people.find(b => b.person === follow)?.frames ?? [];
+  function sighting(person = follow) {
+    const frames = data?.bodies?.people.find(b => b.person === person)?.frames ?? [];
     let best: number | null = null;
     for (const f of frames) {
       if (f.sure > 0 && f.t_ms >= start && f.t_ms < end && (best == null || Math.abs(f.t_ms - cursor.current) < Math.abs(best - cursor.current))) best = f.t_ms;
@@ -289,135 +381,247 @@ export default function Reconstruction({ id, fps, now, rallies, people, onClose 
     : "Preparing…";
   const portion = progress && progress.total ? progress.done / progress.total : 0;
   const making = !!data?.building && !failure;
-  const waiting = !data || hallLoading || loading > 0;
+  const waiting = !data || loading > 0;
+
+  const touches = (data?.touches ?? []).map(t => ({ ...t, by: members.find(m => m.person === t.person) }))
+    .filter(t => !t.by || !ignored(t.by.team));
+  const latest = touches.findLastIndex(t => t.t_ms <= ms + 20);
+  const sides = [1, 2, 0].map(n => [n, listed.filter(m => m.team === n)] as const).filter(([, side]) => side.length);
+  const picked = listed.find(m => m.person === selected);
+  const set = (key: keyof Options) => (on: boolean) => setOptions(o => ({ ...o, [key]: on }));
+  const empty = making || waiting ? "Still being made…" : "Nobody was read in this rally.";
+
+  function press(e: React.KeyboardEvent) {
+    const on = e.target as HTMLElement;
+    if (e.key === "Escape") {
+      e.preventDefault();
+      // Or the match screen, listening again by then, would close as well.
+      e.stopPropagation();
+      if (steered) setSteered(null);
+      else onClose(cursor.current);
+      return;
+    }
+    if (e.ctrlKey || e.metaKey || e.altKey || on.matches("select,input")) return;
+    // While the view is highlighted these move it. In first person only the head turns, so Space still plays.
+    if (steered && steers(e.nativeEvent) && !(shown === "first" && e.key === " ")) return;
+    // The position slider moves with these, and the view doesn't turn with it.
+    if (on.getAttribute("role") === "slider" && /^(Arrow|Page|Home|End)/.test(e.key)) return e.stopPropagation();
+    // Space presses a button reached with the keyboard; one clicked on has given the focus back.
+    if (e.key === " " && on.tagName === "BUTTON") return;
+    const key = e.key.toLowerCase();
+    if (key === " ") toggle();
+    else if (key === ",") step(-1);
+    else if (key === ".") step(1);
+    else if (key === "[") setSpeed(SPEEDS[Math.max(0, SPEEDS.indexOf(speed) - 1)]);
+    else if (key === "]") setSpeed(SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(speed) + 1)]);
+    else if (key === "l") setLoop(!loop);
+    else if (key === "n") set("names")(!options.names);
+    else if (key === "t") set("trail")(!options.trail);
+    else if (key === "b" && shown === "first") set("eyes")(!options.eyes);
+    else if (key === "p") setScore(!score);
+    else if (key === "v" && source) setVideo(!video);
+    else return;
+    e.preventDefault();
+  }
 
   return (
-    <div tabIndex={-1} role="dialog" aria-label="Reconstruction"
-      onKeyDown={e => {
-        if (e.key === "Escape") {
-          e.preventDefault();
-          if (dressing) { setDressing(false); focus(); } else onClose(cursor.current);
-          return;
-        }
-        if (e.ctrlKey || e.metaKey || e.altKey || (e.target as HTMLElement).matches("select,input")) return;
-        if (e.key === " " && e.target === canvas.current) { e.preventDefault(); toggle(); }
-        if (e.key === "," || e.key === ".") { e.preventDefault(); step(e.key === "." ? 1 : -1); }
-      }}
-      className="no-print screen z-30 flex flex-col bg-bg outline-none">
-      <header className="flex flex-wrap items-center gap-2 border-b border-line bg-panel px-4 py-2.5">
-        <h1 className="mr-3 text-lg font-semibold">Reconstruction</h1>
-        <button className="button icon-button" aria-label="Previous rally" disabled={!index} onClick={() => change(index - 1)}>←</button>
-        <select aria-label="Rally" value={index} onChange={e => { change(+e.target.value); focus(); }}>
-          {live.map((r, i) => <option key={i} value={i}>Rally {r.number} · {clock(r.from_ms / 1000)}</option>)}
-        </select>
-        <button className="button icon-button" aria-label="Next rally" disabled={index === live.length - 1} onClick={() => change(index + 1)}>→</button>
-        <div className="ml-auto flex items-center gap-3 text-xs">
-          {[1, 2].map(n => <span key={n} className="flex items-center gap-1.5">
-            <span className="size-2.5 rounded-full" style={{ background: TEAM_COLOURS[n - 1] }} />
-            <span className="max-w-40 truncate">{team(n)}</span>
-          </span>)}
-          <button className="button" onClick={() => onClose(cursor.current)}>Back to video <kbd>Esc</kbd></button>
+    <div ref={root} tabIndex={-1} role="dialog" aria-label="Reconstruction" onKeyDown={press}
+      // The keys work again after anything is clicked.
+      onClick={e => { if (e.detail > 0 && !(e.target as HTMLElement).closest("select,input,label")) focus(); }}
+      className="no-print screen z-30 flex flex-col gap-3 bg-bg p-3 outline-none max-lg:gap-2 max-lg:p-2">
+      <header className="match-head flex-wrap">
+        <button className="tool icon-only" onClick={() => onClose(cursor.current)} aria-label="Back to video" title="Back to the video (Esc)"><Icon name="back" size={18} /></button>
+        <div className="match-title">
+          <h1 className="truncate text-[15px] font-semibold leading-tight">Reconstruction</h1>
+          <p className="truncate text-xs leading-tight text-dim">
+            <span className="status-dot" data-state={problem ? "failed" : making || waiting ? "running" : "done"} aria-hidden="true" />{name}
+          </p>
         </div>
+        <div className="tools" role="group" aria-label="Which rally">
+          <button className="tool icon-only" aria-label="Previous rally" title="Previous rally" disabled={!index && !back} onClick={() => (index ? change(index - 1) : back?.())}><Icon name="back" size={16} /></button>
+          <select className="picker max-w-64" aria-label="Rally" value={index} onChange={e => { change(+e.target.value); focus(); }}>
+            {live.map((r, i) => <option key={i} value={i}>Rally {r.number} · {at(r.from_ms)} · {r.won ? `${team(r.won)} won` : "Winner unknown"}</option>)}
+          </select>
+          <button className="tool icon-only" aria-label="Next rally" title="Next rally" disabled={index === live.length - 1 && !onward} onClick={() => (index < live.length - 1 ? change(index + 1) : onward?.())}><span className="rotate-180"><Icon name="back" size={16} /></span></button>
+        </div>
+        <div className="tools views" role="group" aria-label="Where to watch from">
+          {VIEWS.filter(([v]) => v !== "filmed" || data?.lens).map(([v, label, icon, title]) =>
+            <Tool key={v} icon={icon} title={`${label}: ${title}`} aria-pressed={shown === v}
+              disabled={v === "first" && !listed.length} onClick={() => choose(v)}>{label}</Tool>)}
+        </div>
+        <button className="tool icon-only ml-auto" aria-label="Side panel" title={panel ? "Hide the side panel" : "Show the side panel"} aria-pressed={!!panel}
+          onClick={() => setPanel(panel ? null : lastPanel.current)}>
+          <Icon name="panel" size={18} />
+        </button>
       </header>
 
-      <div className="flex flex-wrap items-center gap-2 px-4 py-2">
-        <div className="flex flex-wrap gap-1">
-          {VIEWS.filter(([v]) => v !== "filmed" || data?.lens).map(([v, name, title]) =>
-            <button key={v} className="button" title={title} aria-pressed={shown === v}
-              disabled={v === "first" && !members.length} onClick={() => choose(v)}>{name}</button>)}
-        </div>
-        {shown === "first" && <>
-          <select aria-label="View as player" className="max-w-64" value={follow ?? ""}
-            onChange={e => { setFollow(+e.target.value); setSelected(+e.target.value); focus(); }}>
-            {members.map(m => <option key={m.person} value={m.person}>{m.team ? team(m.team) + " · " : ""}{m.name}</option>)}
-          </select>
-          <label className="flex items-center gap-1.5 text-sm">
-            <input type="checkbox" checked={options.eyes} onChange={e => { setOptions({ ...options, eyes: e.target.checked }); focus(); }} />
-            Eyes on the ball
-          </label>
-        </>}
-        {shown !== "first" && selected != null && members.some(m => m.person === selected) &&
-          <button className="button primary" onClick={() => { setFollow(selected); setView("first"); focus(); }}>
-            See as {members.find(m => m.person === selected)!.name}
-          </button>}
-        <div className="ml-auto flex flex-wrap items-center gap-3 text-sm">
-          <label className="flex items-center gap-1.5" title="A faded name marks a player hidden from the camera just then, whose movement is predicted">
-            <input type="checkbox" checked={options.names} onChange={e => { setOptions({ ...options, names: e.target.checked }); focus(); }} />Names
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input type="checkbox" checked={options.trail} onChange={e => { setOptions({ ...options, trail: e.target.checked }); focus(); }} />Ball trail
-          </label>
-          <label className="flex items-center gap-1.5">
-            <input type="checkbox" checked={video} disabled={!source} onChange={e => { setVideo(e.target.checked); focus(); }} />Video
-          </label>
-          <button className="button" aria-pressed={dressing} disabled={!members.length} onClick={() => setDressing(!dressing)}>Bodies…</button>
-          <button className="button" onClick={() => { scene.current?.reset(); focus(); }}>Reset view</button>
-        </div>
-      </div>
-
-      <div className="relative min-h-44 flex-1 overflow-hidden bg-[#0e141d]">
-        <canvas ref={canvas} tabIndex={0} aria-label="The rally in 3D"
-          className="absolute inset-0 size-full cursor-grab touch-none outline-none active:cursor-grabbing" />
-        {problem ? <div className="absolute inset-x-0 top-4 mx-auto grid w-fit max-w-[90%] justify-items-center gap-2 rounded-xl bg-black/75 px-5 py-4 text-center text-sm text-white" role="alert">
-          {problem}
-          {graphics && failure && <button className="button primary" onClick={async () => {
-            setFailure("");
-            await api.reconstructionRetry(id, start, end).catch(() => {});
-            setReload(n => n + 1);
-          }}>Try again</button>}
-        </div> : (making || waiting) && <div className="pointer-events-none absolute inset-x-0 top-4 mx-auto grid w-fit min-w-72 gap-2 rounded-xl bg-black/70 px-5 py-3 text-sm text-white" role="status">
-          {making ? stage : "Loading…"}
-          {making && <div className="h-1.5 overflow-hidden rounded-full bg-white/20">
-            <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: Math.round(portion * 100) + "%" }} />
+      <div className="flex min-h-0 flex-1 gap-3 max-lg:gap-2">
+        <div className="stage" data-steer="view" data-steered={!!steered}>
+          {steered && !outOfSight && <MoveHint low key={String(shown === "first")}>
+            {shown === "first" ? "Drag or arrows to look around · Reset looks ahead again · Esc to stop"
+              : "W A S D to move · Space up, Ctrl down · Shift to go faster · drag or arrows to look · scroll forward and back · Esc to stop"}
+          </MoveHint>}
+          <canvas ref={canvas} tabIndex={0} aria-label="The rally in 3D. Enter to move about in it" onKeyDown={e => { if (e.key === "Enter") setSteered("view"); }}
+            className="absolute inset-0 size-full cursor-grab touch-none outline-none active:cursor-grabbing" />
+          {score && <TeamSides.Provider value={NO_SIDES}><Score at={scoreAt(rallies, ms, from.score)} /></TeamSides.Provider>}
+          {problem ? <div className="glass absolute inset-x-0 top-14 mx-auto grid w-fit max-w-[90%] justify-items-center gap-2 rounded-xl px-5 py-4 text-center text-sm" role="alert">
+            {problem}
+            {graphics && failure && <button className="button primary" onClick={async () => {
+              setFailure("");
+              await api.reconstructionRetry(id, start, end).catch(() => {});
+              setReload(n => n + 1);
+            }}>Try again</button>}
+          </div> : (making || waiting) && <div className="glass pointer-events-none absolute inset-x-0 top-14 mx-auto grid w-fit min-w-72 gap-2 rounded-xl px-5 py-3 text-sm" role="status">
+            {making ? stage : "Loading…"}
+            {making && <div className="h-1.5 overflow-hidden rounded-full bg-white/20">
+              <div className="h-full rounded-full bg-accent transition-[width]" style={{ width: Math.round(portion * 100) + "%" }} />
+            </div>}
+            {making && <span className="text-xs text-white/70">Made once from the video, then kept.</span>}
           </div>}
-          {making && <span className="text-xs text-white/70">Made once from the video, then kept.</span>}
-        </div>}
-        {outOfSight && <button className="button primary absolute bottom-4 left-1/2 -translate-x-1/2" onClick={() => {
-          const t = sighting();
-          if (t != null) seek(t);
-          focus();
-        }}>{followed?.name} is out of the camera's view · Jump to when they're seen</button>}
-        {video && source && <video ref={film} src={api.url(source)} muted playsInline preload="auto" aria-label="The video at this moment"
-          className="absolute bottom-3 left-3 w-[min(34%,30rem)] rounded-lg border border-white/30 bg-black shadow-lg" />}
-        {dressing && <aside aria-label="Bodies" className="absolute inset-y-0 right-0 w-96 max-w-full overflow-y-auto border-l border-line bg-panel p-4 text-sm">
-          <div className="mb-2 flex items-center">
-            <h2 className="heading mr-auto">Bodies</h2>
-            <button className="button" onClick={() => { setDressing(false); focus(); }}>Done</button>
+          {outOfSight ? <button className="button primary absolute bottom-4 left-1/2 -translate-x-1/2" onClick={() => {
+            const t = sighting();
+            if (t != null) seek(t);
+          }}>{followed?.name} is out of the camera's view · Jump to when they're seen</button>
+            : !steered && shown === "free" && !problem && <p className="glass pointer-events-none absolute right-3 bottom-3 rounded-lg px-3 py-1.5 text-xs">Click the view to move about</p>}
+          {video && source && <video ref={film} src={api.url(source)} muted playsInline preload="auto" aria-label="The video at this moment"
+            className="absolute bottom-3 left-3 w-[min(34%,30rem)] rounded-lg border border-white/30 bg-black shadow-lg" />}
+        </div>
+
+        {panel && <div className="side">
+          <div className="side-tabs" role="group" aria-label="Side panel shows">
+            {PANELS.map(([p, label]) => <button key={p} aria-pressed={panel === p} onClick={() => setPanel(p)}>{label}</button>)}
           </div>
-          <p className="mb-3 text-dim">What each player is modelled as. Their shirt, shorts and hair colours come from the video.</p>
-          <BodyRow name="Everyone" chosen={looks.everyone ?? DEFAULT_BODY} pick={look => dress(null, look)} />
-          {members.filter(m => m.person < UNNAMED).map(m => <BodyRow key={m.person} name={m.name} tint={m.tint}
-            chosen={looks.people[m.person] ?? null} pick={look => dress(m.person, look)} />)}
-        </aside>}
+          {panel === "rallies" && <aside className="side-body" aria-label="Rallies in this match">
+            <ol ref={list} className="rows" aria-label="Rallies">
+              {live.map((r, i) => <li key={r.from_ms} className="row flex items-center gap-1" aria-current={i === index}>
+                <button className="flex min-w-0 flex-1 cursor-pointer items-center gap-1 text-left" onClick={() => change(i)} aria-label={`Rally ${r.number} at ${at(r.from_ms)}`}>
+                  <span className="w-[50px] flex-none pl-[9px] text-xs text-dim">{at(r.from_ms)}</span>
+                  <span className="row-main truncate">
+                    Rally {r.number}
+                    <span className="block truncate text-xs text-dim">{r.won ? <><Mark team={r.won} />{team(r.won)} won</> : "Winner unknown"}</span>
+                  </span>
+                  <span className="row-score">
+                    <span className={r.won === 1 ? "font-semibold text-text" : ""}>{r.score[0]}</span>–<span className={r.won === 2 ? "font-semibold text-text" : ""}>{r.score[1]}</span>
+                  </span>
+                </button>
+              </li>)}
+            </ol>
+          </aside>}
+          {panel === "actions" && <aside className="side-body" aria-label="Actions in this rally">
+            <ol className="rows" aria-label="Actions">
+              {touches.map((t, i) => <li key={t.t_ms + "-" + t.person} className={`row flex items-center ${i > latest ? "opacity-55" : ""}`} aria-current={i === latest}>
+                <button className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1.5 pr-1 text-left" onClick={() => { seek(t.t_ms); if (t.by) pickOut(t.person); }}
+                  aria-label={`${actionName(t.action)} at ${at(t.t_ms, true)}`}>
+                  <span className="w-11 shrink-0 pl-2 text-xs text-dim">{at(t.t_ms)}</span>
+                  <span className="w-[4.5rem] shrink-0 font-medium">{actionName(t.action)}</span>
+                  <span className="min-w-0 flex-1 truncate">{!!t.by?.team && <Mark team={t.by.team} />}{t.by?.name ?? "unknown"}</span>
+                </button>
+              </li>)}
+              {!touches.length && <li className="p-2 text-xs text-dim">{data ? "No touches were found in this rally." : "Loading…"}</li>}
+            </ol>
+          </aside>}
+          {panel === "players" && <aside className="side-body" aria-label="Players in this rally">
+            <div className="rows">
+              {sides.map(([n, side]) => <section key={n} className="mb-3">
+                <h2 className="mb-1 flex items-center px-2 text-xs font-semibold text-dim">{n ? <><Mark team={n} />{team(n)}</> : "No team"}</h2>
+                <ul>
+                  {side.map(m => <li key={m.person} className="row flex items-center" aria-current={m.person === (shown === "first" ? follow : selected)}>
+                    <button className="row-main truncate pl-2" onClick={() => pickOut(m.person)}>{m.name}</button>
+                    <button className="row-add" aria-label={`See as ${m.name}`} title={`See the rally through ${m.name}'s eyes`} onClick={() => seeAs(m.person)}><Icon name="eye" size={15} /></button>
+                  </li>)}
+                </ul>
+              </section>)}
+              {!listed.length && <p className="p-2 text-xs text-dim">{empty}</p>}
+            </div>
+          </aside>}
+          {panel === "bodies" && <aside className="side-body text-sm" aria-label="Bodies">
+            <div className="rows">
+              <div className="review mb-4">
+                <label className="flex flex-col gap-2 font-medium">
+                  Build a player from footage
+                  <select className="picker" disabled={!data?.lens} value={matched ?? ""} onChange={e => {
+                    const person = e.target.value === "" ? null : Number(e.target.value);
+                    setFit({});
+                    setChoice(person != null && data?.lens ? { person, lens: data.lens, light: lightOf(data) } : null);
+                    setSelected(person);
+                  }}>
+                    <option value="">Use avatars for everyone</option>
+                    {matched != null && !subject && <option value={matched}>Player {matched} (absent this rally)</option>}
+                    {listed.filter(m => m.person > 0 && m.person < UNNAMED).map(m => <option key={m.person} value={m.person}>{m.name}</option>)}
+                  </select>
+                </label>
+                <p className="mt-2 text-xs text-dim" role="status">
+                  {!choice ? "Choose a tracked player to build their body and clothing from the full match. The result follows them across rallies."
+                    : fit.error ? fit.error
+                    : !fit.recording ? fit.status
+                    : `Built from ${fit.recording.views} video ${fit.recording.views === 1 ? "frame" : "frames"}. ${fit.recording.faces > 1
+                        ? `Combined ${fit.recording.faces} views of the face. ` : ""}${fit.recording.restored
+                        ? "AI restoration estimates facial details. " : ""}Depth and hidden details are approximate.`}
+                </p>
+                {subject && fit.recording &&
+                  <button className="button mt-2" onClick={() => {
+                    seek(sighting(subject.person) ?? cursor.current);
+                    scene.current?.closeUp(subject.person, cursor.current);
+                  }}>Inspect player up close</button>}
+              </div>
+              {listed.length ? <>
+                <p className="mb-3 text-xs text-dim">Avatar choices apply to the other players.</p>
+                <BodyRow name="Everyone" chosen={looks.everyone ?? DEFAULT_BODY} pick={look => dress(null, look)} />
+                {listed.filter(m => m.person < UNNAMED && m.person !== matched).map(m => <BodyRow key={m.person} name={m.name} tint={m.tint}
+                  chosen={looks.people[m.person] ?? null} pick={look => dress(m.person, look)} />)}
+              </> : <p className="text-xs text-dim">{empty}</p>}
+            </div>
+          </aside>}
+        </div>}
       </div>
 
-      <footer className="border-t border-line bg-panel px-4 py-2.5">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-          <button className="button primary w-20" onClick={() => { toggle(); focus(); }}>{playing ? "Pause" : "Play"}</button>
-          <button className="button icon-button" aria-label="Previous frame" onClick={() => { step(-1); focus(); }}>‹</button>
-          <button className="button icon-button" aria-label="Next frame" onClick={() => { step(1); focus(); }}>›</button>
-          <span className="text-xs tabular-nums">{clock(ms / 1000, true)}</span>
-          <div className="relative min-w-40 flex-1">
-            <input className="w-full accent-accent" aria-label="Rally time" type="range" min={start} max={end - 1}
-              step={1} value={Math.floor(ms)} onChange={e => seek(+e.target.value)} onPointerUp={focus} />
-            <div className="pointer-events-none absolute inset-x-2 -bottom-1 h-1.5">
-              {data?.touches.map(t => <span key={t.t_ms + "-" + t.person} title={t.action} className="absolute top-0 h-1.5 w-0.5 rounded bg-accent"
-                style={{ left: (t.t_ms - start) / Math.max(1, end - start) * 100 + "%" }} />)}
+      <div className="deck">
+        <div className="lanes" role="group" aria-label="Touches in this rally">
+          {touches.map(t => <button key={t.t_ms + "-" + t.person} tabIndex={-1} onClick={() => seek(t.t_ms)}
+            className={`lane-rally -translate-x-1/2 ${t.by?.team === 1 ? "bg-team1" : t.by?.team === 2 ? "bg-team2" : "bg-dim"}`}
+            style={{
+              left: (t.t_ms - start) / Math.max(1, end - 1 - start) * 100 + "%", width: 10,
+              top: t.by?.team === 2 ? "calc(50% + 1px)" : 0, height: t.by?.team ? "calc(50% - 1px)" : "100%",
+            }}
+            title={`${actionName(t.action)}, ${at(t.t_ms, true)}: ${t.by?.name ?? "unknown"}`}
+            aria-label={`Go to the ${actionName(t.action).toLowerCase()} at ${at(t.t_ms, true)}`} />)}
+        </div>
+        <Slider.Root className="scrub" min={start} max={end - 1} step={1} value={[Math.floor(ms)]} onValueChange={([t]) => seek(t)}>
+          <Slider.Track className="scrub-track"><Slider.Range className="absolute h-full rounded-full bg-accent" /></Slider.Track>
+          <Slider.Thumb className="scrub-thumb with-line" aria-label="Rally time" />
+        </Slider.Root>
+
+        <div className="controls">
+          <div className="controls-part">
+            <span className="mr-1 whitespace-nowrap text-sm font-medium">{at(ms, true)} <span className="font-normal text-dim">/ {at(end)}</span></span>
+            <select className="picker" aria-label="Playback speed" title="Speed ([ and ])" value={speed} onChange={e => { setSpeed(+e.target.value); focus(); }}>
+              {SPEEDS.map(x => <option key={x} value={x}>{x}×</option>)}
+            </select>
+            <Toggle icon="loop" label="Loop" shortcut="L" on={loop} set={setLoop} />
+          </div>
+          <div className="controls-part">
+            <button className="tool icon-only" onClick={() => step(-1)} aria-label="Previous frame" title="Back one picture (,)"><Icon name="previous" size={18} /></button>
+            <button className="play" onClick={toggle} aria-label={playing ? "Pause" : "Play"} title={playing ? "Pause (Space)" : "Play (Space)"}><Icon name={playing ? "pause" : "play"} size={22} /></button>
+            <button className="tool icon-only" onClick={() => step(1)} aria-label="Next frame" title="Forward one picture (.)"><Icon name="next" size={18} /></button>
+          </div>
+          <div className="controls-part justify-end">
+            {shown === "first" ? <>
+              <select aria-label="View as player" title="Whose eyes to see through" className="picker min-w-0 max-w-44" value={follow ?? ""} onChange={e => { seeAs(+e.target.value); focus(); }}>
+                {sides.map(([n, side]) =>
+                  <optgroup key={n} label={n ? team(n) : "No team"}>{side.map(m => <option key={m.person} value={m.person}>{m.name}</option>)}</optgroup>)}
+              </select>
+              <Toggle icon="ball" label="Eyes on the ball" shortcut="B" on={options.eyes} set={set("eyes")} />
+            </> : picked && <Tool icon="eye" title={`See the rally through ${picked.name}'s eyes`} onClick={() => seeAs(picked.person)}>See as {picked.name}</Tool>}
+            <Tool icon="frame" title="Put the view back where it started" onClick={() => scene.current?.reset()}>Reset</Tool>
+            <div className="toggles" role="group" aria-label="Shown in 3D">
+              <Toggle icon="tag" label="Names" shortcut="N" on={options.names} set={set("names")} />
+              <Toggle icon="trail" label="Ball trail" shortcut="T" on={options.trail} set={set("trail")} />
+              <Toggle icon="score" label="Score" shortcut="P" on={score} set={setScore} />
+              <Toggle icon="matches" label="Video" shortcut="V" on={video} set={setVideo} disabled={!source} />
             </div>
           </div>
-          <span className="text-xs text-dim tabular-nums">{clock(end / 1000, true)}</span>
-          <select aria-label="Playback speed" value={speed} onChange={e => { setSpeed(+e.target.value); focus(); }}>
-            {[0.1, 0.25, 0.5, 1, 1.5, 2].map(x => <option key={x} value={x}>{x}×</option>)}
-          </select>
-          <label className="flex items-center gap-1.5 text-sm">
-            <input type="checkbox" checked={loop} onChange={e => { setLoop(e.target.checked); focus(); }} />Loop
-          </label>
         </div>
-        <p className="mt-1.5 text-xs text-dim">
-          {shown === "first" ? "Drag to look around · Reset view looks ahead again"
-            : "Drag to look · WASD to move · Q/E down and up · Shift faster · Scroll forward and back · Click a player to pick them"}
-        </p>
-      </footer>
+      </div>
     </div>
   );
 }

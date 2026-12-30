@@ -8,7 +8,10 @@ import {
 } from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { clone } from "three/addons/utils/SkeletonUtils.js";
-import { J, type Pose } from "./motion";
+import { J, emptyPose, type Pose } from "./motion";
+import type { Body } from "../bindings/Body";
+import { steadied, usualShape, withinBody, type Shape } from "./limits";
+import { CHEST, FLAT, FORE, HEAD, TURNED, bendTo, ends, limbsOf, rigged, shareTwist, wholly, type Limbs, type Rigged } from "./turns";
 
 export const BODIES = [
   { id: "tank", name: "Tank top" },
@@ -220,8 +223,169 @@ export class Figure {
     return this.restAt(to).clone().sub(this.restAt(from));
   }
 
+  /** `body` as this figure moves: by its bones' turns where they were read, and
+   *  else its readings brought within this figure's build (see limits). */
+  steady(body: Body) {
+    let done = this.steadies.get(body);
+    if (!done) {
+      const even = steadied(body, this.shape ??= usualShape(this.height));
+      const limbs = limbsOf(body);
+      done = { body: limbs ? wholly(body, even, f => this.turnsFrom(f)) : even, limbs };
+      this.steadies.set(body, done);
+    }
+    this.grow(done.limbs);
+    return done.body;
+  }
+  private shape?: Shape;
+  private steadies = new WeakMap<Body, { body: Body; limbs: Limbs | null }>();
+  private rig?: Rigged[];
+  private limbs: Limbs | null = null;
+
+  /** Gives the figure limbs and a trunk as long as the player's, near enough to
+   *  its own, so that its feet, shoulders and hands are where theirs were. */
+  private grow(limbs: Limbs | null) {
+    if (limbs === this.limbs) return;
+    this.limbs = limbs;
+    const ends = [["Thigh", "Calf"], ["Calf", "Foot"], ["UpperArm", "Forearm"], ["Forearm", "Hand"]];
+    for (const side of ["L", "R"]) {
+      ends.forEach(([from, to], i) => {
+        const names = [`Bip01_${side}_${from}`, `Bip01_${side}_${to}`];
+        const own = this.along(names[0], names[1]).length() * this.root.scale.x;
+        this.stretch(names[1], limbs ? MathUtils.clamp(limbs[i] / own, 0.85, 1.18) : 1);
+      });
+      this.stretch(`Bip01_${side}_UpperArm`, 1);
+    }
+    // The hips and the bone the thighs hang from stay as they are.
+    const between = (part: string) => this.restAt(`Bip01_L_${part}`).clone().add(this.restAt(`Bip01_R_${part}`)).multiplyScalar(0.5);
+    const hips = between("Thigh"), low = this.restAt("Bip01_Spine").distanceTo(hips);
+    const own = between("UpperArm").distanceTo(hips) - low;
+    const trunk = limbs ? MathUtils.clamp((limbs[4] / this.root.scale.x - low) / own, 0.8, 1.18) : 1;
+    for (const part of ["Spine1", "Spine2", "Neck"]) this.stretch(`Bip01_${part}`, trunk);
+  }
+  private lengths = new Map<Bone, V>();
+
+  /** Puts a bone `by` times as far from the one it hangs from as it is at rest. */
+  private stretch(name: string, by: number) {
+    const bone = this.bones.get(name);
+    if (!bone) return;
+    const was = this.lengths.get(bone) ?? bone.position.clone();
+    this.lengths.set(bone, was);
+    bone.position.copy(was).multiplyScalar(by);
+  }
+
+  private rigging() {
+    return this.rig ??= rigged(name => this.restAt(name)).filter(r => this.bones.has(r.bone));
+  }
+
+  /** The bones' turns that posing by a frame's points comes to. */
+  private turnsFrom(frame: Body["frames"][number]) {
+    const pose = emptyPose();
+    for (let i = 0; i < pose.joints.length; i++) pose.joints[i] = (frame.joints[i] ?? 0) / 1000;
+    [pose.at, pose.lift] = [frame.at, frame.lift];
+    this.pose(pose, null);
+    const out = new Float32Array(TURNED * 4);
+    for (let i = 3; i < out.length; i += 4) out[i] = 1;
+    // Fingers no one saw are a little curled, as they are at rest.
+    for (const { bone, slot, back } of this.rigging()) {
+      const node = this.bones.get(bone)!;
+      this.turnOf(node).multiply(this.from.rest.get(bone)!.turn.clone().invert()).multiply(back).toArray(out, slot * 4);
+    }
+    return out;
+  }
+
+  /** Poses the figure by its bones' turns. */
+  private poseTurned(pose: Pose) {
+    this.turns.clear();
+    const turn = (slot: number) => new Quaternion().fromArray(pose.quats, slot * 4);
+    for (const { bone, slot, fix } of this.rigging()) {
+      const own = slot === FORE.L || slot === FORE.R ? shareTwist(turn(slot), turn(slot + 1)) : turn(slot);
+      this.set(bone, own.multiply(fix));
+    }
+    this.facing.copy(inCourt(Z.clone().applyQuaternion(turn(HEAD))));
+    this.chest.copy(inCourt(Z.clone().applyQuaternion(turn(CHEST)).setY(0).normalize()));
+    this.reach(pose);
+  }
+
+  /** Where a bone is, in the model's space. */
+  private where(name: string) {
+    const bone = this.bones.get(`Bip01_${name}`);
+    return bone ? this.root.worldToLocal(bone.getWorldPosition(new V())) : new V();
+  }
+
+  /** Stands the posed body where the player was, its feet, shoulders and hands
+   *  just where theirs were: it isn't built quite like them, so by its turns
+   *  alone they come out a few centimetres off, sliding on the floor and missing
+   *  the ball. The shoulders matter as much as the hands: from ones out of place,
+   *  a straight arm has to bend to get its hand there. */
+  private reach(pose: Pose) {
+    const s = this.root.scale.x, { hips, balls, shoulders, wrists } = ends(pose);
+    this.root.position.set(0, 0, 0);
+    this.root.updateMatrixWorld(true);
+    const height = (part: string) => this.restAt(`Bip01_${part}`).y;
+    // Up by as much as this figure's ankles are higher in its shoes.
+    const sole = (height("L_Foot") + height("R_Foot")) / 2 * s - FLAT.ankle;
+    const middle = this.where("L_Thigh").add(this.where("R_Thigh")).multiplyScalar(0.5);
+    const model = (p: V) => new V((p.x - hips.x) / s, (p.z - hips.z) / s, -(p.y - hips.y) / s).add(middle);
+    const legs = (["L", "R"] as const).map(side => {
+      const [hip, knee, ankle, ball] = ["Thigh", "Calf", "Foot", "Toe0"].map(part => this.where(`${side}_${part}`));
+      const to = model(balls[side]);
+      to.y += (height(`${side}_Toe0`) * s - FLAT.ball - sole) / s;
+      return { side, hip, knee, ankle, to: to.sub(ball).add(ankle) };
+    });
+    // The hips come down if a leg would be too short to get there.
+    let drop = 0;
+    for (const { hip, knee, ankle, to } of legs) {
+      const long = (knee.distanceTo(hip) + ankle.distanceTo(knee)) * 0.998;
+      const flat = Math.hypot(to.x - hip.x, to.z - hip.z);
+      if (flat < long) drop = Math.max(drop, hip.y - to.y - Math.sqrt(long * long - flat * flat));
+    }
+    drop = Math.min(drop, 0.08 / s);
+    for (const { side, hip, knee, ankle, to } of legs) {
+      to.y += drop;
+      const ahead = Z.clone().applyQuaternion(this.turnedBy(`${side}_Thigh`));
+      this.turnBones([`${side}_Thigh`, `${side}_Calf`], [`${side}_Foot`, `${side}_Toe0`], bendTo(hip, knee, ankle, to, ahead));
+    }
+    for (const side of ["L", "R"] as const) {
+      const placed = (p: V) => model(p).add(new V(0, drop - sole / s, 0));
+      this.shoulder(side, placed(shoulders[side]));
+      const [shoulder, elbow, wrist] = ["UpperArm", "Forearm", "Hand"].map(part => this.where(`${side}_${part}`));
+      const to = placed(wrists[side]);
+      const out = new V(side === "L" ? 0.5 : -0.5, -1, 0).applyQuaternion(this.turnedBy("Spine2"));
+      this.turnBones([`${side}_UpperArm`, `${side}_Forearm`], [`${side}_Hand`], bendTo(shoulder, elbow, wrist, to, out));
+    }
+    this.root.position.set(hips.x - s * middle.x, hips.y + s * middle.z, hips.z + sole - s * (middle.y + drop));
+    this.root.updateMatrixWorld(true);
+  }
+
+  /** Brings a shoulder to `to`, by turning the collarbone and making it as long
+   *  as that takes, within reason. The arm stays turned as it was. */
+  private shoulder(side: "L" | "R", to: V) {
+    const names = ["Clavicle", "UpperArm"].map(part => `${side}_${part}`);
+    this.stretch(`Bip01_${names[1]}`, 1);
+    const [from, now] = names.map(name => this.where(name));
+    const way = to.clone().sub(from), was = now.clone().sub(from);
+    this.stretch(`Bip01_${names[1]}`, MathUtils.clamp(way.length() / was.length(), 0.6, 1.5));
+    this.turnBones([names[0]], [names[1], `${side}_Forearm`, `${side}_Hand`],
+      [new Quaternion().setFromUnitVectors(was.normalize(), way.normalize())]);
+  }
+
+  /** How far a bone is turned from its rest. */
+  private turnedBy(name: string) {
+    const bone = this.bones.get(`Bip01_${name}`), rest = this.from.rest.get(`Bip01_${name}`);
+    return bone && rest ? this.turnOf(bone).multiply(rest.turn.clone().invert()) : new Quaternion();
+  }
+
+  /** Turns bones, such as a limb's two, by `turns`, and leaves what hangs from
+   *  them, the `rest`, turned as it was. */
+  private turnBones(names: string[], rest: string[], turns: Quaternion[]) {
+    const now = [...names, ...rest].map(name => this.turnedBy(name));
+    [...names, ...rest].forEach((name, i) => this.set(`Bip01_${name}`, i < names.length ? turns[i].clone().multiply(now[i]) : now[i]));
+  }
+
   /** Poses the figure; `ball` is where the ball is, if there is one. */
   pose(pose: Pose, ball: V | null) {
+    if (pose.turned) return this.poseTurned(pose);
+    withinBody(pose, this.shape ??= usualShape(this.height));
     this.turns.clear();
     // Into the model's space: x the body's left, y up, z forward.
     const p = Array.from({ length: 27 }, (_, i) =>
@@ -251,7 +415,10 @@ export class Figure {
       const restBend = new V().crossVectors(restThigh, Z.clone().negate()).normalize();
       this.set(names[0], turning(thigh, bend, restThigh, restBend));
       this.set(names[1], turning(shin, bend, this.along(names[1], names[2]), restBend));
-      this.set(names[2], turning(from(ankle, toe), bend, this.along(names[2], names[3]), X));
+      // The toe that is read is ahead of the bone, and nearly on the floor.
+      const s = this.root.scale.x, restToe = this.along(names[2], names[3]);
+      restToe.set(restToe.x, -(FLAT.ankle - 0.02) / s, restToe.z + 0.045 / s);
+      this.set(names[2], turning(from(ankle, toe), bend, restToe, X));
     }
 
     this.set("Bip01_Spine1", turning(up, leftHip.clone().lerp(leftShoulder, 0.6), Y, X));

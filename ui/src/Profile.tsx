@@ -1,16 +1,19 @@
 /** Everything about one player: from one match, or over all of them. */
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { ActionMix, AttackPanel, DefencePanel, HowScores, playerScope, ReceivePanel, ServePanel, SetPanel, SkillRadar, TipList, WinByAction } from "./Analysis";
 import type { Action } from "./bindings/Action";
+import type { Figure } from "./bindings/Figure";
 import type { Note } from "./bindings/Note";
+import type { OnTeam } from "./bindings/OnTeam";
 import type { PlayerReport } from "./bindings/PlayerReport";
 import type { Report } from "./bindings/Report";
-import type { RosterEntry } from "./bindings/RosterEntry";
 import type { Season } from "./bindings/Season";
 import { Graph, type Names, pct, type Play } from "./charts";
 import { against, many, signed, SKILLS, type Subject, touchesOf } from "./skills";
-import { record } from "./squads";
+import { SortTable } from "./SortTable";
+import { namedOpponents, type Played, record, UNNAMED } from "./squads";
 import { TechniqueView } from "./Technique";
+import { date, tall } from "./units";
 import { Avatar, type Kind, show, type Slice, Stat, TrendChart, Donut } from "./viz";
 
 const TABS = ["Overview", "Attack", "Receive", "Set", "Serve", "Defence", "Technique", "Matches"] as const;
@@ -22,18 +25,32 @@ const remembered = new Map<number, Tab>();
 type Props = {
   report: Report;
   player: PlayerReport;
+  /** The team the figures are for, or several. */
   teamName: string;
-  entry?: RosterEntry;
+  /** Their place on each of those teams; nothing when the report is of one match. */
+  teams?: OnTeam[];
   /** Over all matches; nothing when the report is of one match. */
-  season?: Season;
+  season?: Played;
   /** What the figures cover, when there is no season. */
   span?: string;
   play: Play;
   /** The videos they played in, for looking at technique. */
   videos: number[];
+  /** Chooses which team's matches are counted, shown beside the tabs. */
+  limit?: ReactNode;
+  /** Opens a match from the list of them. */
+  onOpenMatch?: (video: number) => void;
 };
 
-export function Profile({ report, player, teamName, entry, season, span, play, videos }: Props) {
+/** Where someone plays, and how tall they are. */
+function placesOf(teams: OnTeam[]) {
+  const role = ({ entry: e }: OnTeam) => [e.number && `No. ${e.number}`, e.position, e.libero && "Libero", e.captain && "Captain"].filter(Boolean);
+  const height = teams.find((t) => t.entry.height_cm)?.entry.height_cm;
+  const places = teams.length > 1 ? teams.map((t) => [t.team.name, role(t).length > 0 && `(${role(t).join(", ")})`].filter(Boolean).join(" ")) : teams.flatMap((t) => [t.team.name, ...role(t)]);
+  return [...places, height && tall(height)].filter(Boolean).join(" · ");
+}
+
+export function Profile({ report, player, teamName, teams, season, span, play, videos, limit, onOpenMatch }: Props) {
   const [tab, setTab] = useState<Tab>(() => remembered.get(player.key) ?? "Overview");
   const choose = (next: Tab) => {
     remembered.set(player.key, next);
@@ -44,9 +61,7 @@ export function Profile({ report, player, teamName, entry, season, span, play, v
   const scope = playerScope(report, player);
   const matches = season?.matches.filter((m) => m.players.some((p) => p.key === player.key)) ?? [];
   const net = player.scored.count - player.gave.count;
-  const about = [teamName, entry?.number && `No. ${entry.number}`, entry?.position, entry?.libero && "Libero", entry?.captain && "Captain", entry?.height_cm && `${entry.height_cm} cm`]
-    .filter(Boolean)
-    .join(" · ");
+  const about = teams ? placesOf(teams) : teamName;
 
   return (
     <div className="flex flex-col gap-4">
@@ -70,10 +85,13 @@ export function Profile({ report, player, teamName, entry, season, span, play, v
         <Stat label="Won when involved" value={pct(player.involved.value)} sub={`${player.involved.count} of ${player.involved.of} rallies`} onClick={player.involved.clips.length ? () => play(`${player.name}: rallies won`, player.involved.clips) : undefined} />
       </div>
 
-      <div role="tablist" aria-label="What to analyse" className="tabs no-print self-start">
-        {TABS.filter((t) => t !== "Matches" || season).map((t) => (
-          <button key={t} role="tab" aria-selected={tab === t} className="tab" onClick={() => choose(t)}>{t}</button>
-        ))}
+      <div className="no-print flex flex-wrap items-center gap-2">
+        <div role="tablist" aria-label="What to analyse" className="tabs mr-auto">
+          {TABS.filter((t) => t !== "Matches" || season).map((t) => (
+            <button key={t} role="tab" aria-selected={tab === t} className="tab" onClick={() => choose(t)}>{t}</button>
+          ))}
+        </div>
+        {limit}
       </div>
 
       <div role="tabpanel" aria-label={tab} className="flex flex-col gap-4">
@@ -83,8 +101,8 @@ export function Profile({ report, player, teamName, entry, season, span, play, v
         {tab === "Set" && <SetPanel scope={scope} names={names} play={play} />}
         {tab === "Serve" && <ServePanel scope={scope} names={names} play={play} />}
         {tab === "Defence" && <DefencePanel scope={scope} names={names} play={play} />}
-        {tab === "Technique" && <TechniqueView videos={videos} playerKey={player.key} play={play} />}
-        {tab === "Matches" && season && <Matches season={season} player={player} play={play} />}
+        {tab === "Technique" && <TechniqueView videos={videos} playerKeys={teams?.map((t) => t.key) ?? [player.key]} play={play} />}
+        {tab === "Matches" && season && onOpenMatch && <Matches season={season} player={player} play={play} onOpenMatch={onOpenMatch} />}
       </div>
     </div>
   );
@@ -223,40 +241,47 @@ const MEASURES: { name: string; kind: Kind; of: (p: Season["matches"][number]["p
   { name: "Points added", kind: "number", of: (p) => p.points_added },
 ];
 
-function Matches({ season, player, play }: { season: Season; player: PlayerReport; play: Play }) {
+type Mine = { match: Season["matches"][number]; me: Season["matches"][number]["players"][number] };
+const sum = <T,>(rows: T[], of: (row: T) => number) => rows.reduce((n, r) => n + of(r), 0);
+/** A share or a mean over several matches, each counting for as much as is behind it. */
+const over = <T,>(rows: T[], of: (row: T) => Figure) => {
+  const had = rows.map(of).filter((f) => f.of > 0 && f.value != null);
+  return had.length ? sum(had, (f) => f.value! * f.of) / sum(had, (f) => f.of) : null;
+};
+const won = (o: { won: number; of: number }) => (
+  <><strong>{pct(o.of ? o.won / o.of : null)}</strong> <span className="text-xs text-dim">{o.won} of {o.of}</span></>
+);
+
+function Matches({ season, player, play, onOpenMatch }: { season: Played; player: PlayerReport; play: Play; onOpenMatch: (video: number) => void }) {
   const [measure, setMeasure] = useState(0);
-  const mine = season.matches.flatMap((m) => {
+  const mine: Mine[] = season.matches.flatMap((m) => {
     const me = m.players.find((p) => p.key === player.key);
     return me ? [{ match: m, me }] : [];
   });
   const m = MEASURES[measure];
-  const points = mine.map(({ match, me }) => ({ label: match.date || match.name, figure: m.of(me) }));
-  const opponents = record({ ...season, matches: mine.map((x) => x.match) });
+  const teams = [...new Set(mine.map((x) => x.match.team))];
+  const points = mine.map(({ match, me }) => ({ label: date(match.date) || match.name, figure: m.of(me) }));
+  // Each opponent once for each team that met them, so that neither's record is taken for the other's.
+  const met = teams.flatMap((team) => {
+    const theirs = { matches: mine.filter((x) => x.match.team === team).map((x) => x.match) };
+    return namedOpponents(theirs).length ? record(theirs).map((o) => ({ ...o, team })) : [];
+  });
   return (
     <>
-      <section className="card overflow-x-auto" aria-label="Match by match">
-        <h2 className="heading mb-2">Match by match</h2>
-        <table className="data text-sm">
-          <thead>
-            <tr>{["Date", "Match", "Against", "Touches", "Won", "Given away", "Won when involved", "Pass", "Attack eff."].map((h) => <th key={h}>{h}</th>)}</tr>
-          </thead>
-          <tbody>
-            {mine.map(({ match, me }) => (
-              <tr key={match.video}>
-                <td>{match.date || "–"}</td>
-                <td>{match.name}</td>
-                <td>{match.opponent || "–"}</td>
-                <td>{me.touches}</td>
-                <td>{me.scored.count}</td>
-                <td>{me.gave.count}</td>
-                <td>{pct(me.involved.value)}</td>
-                <td>{me.pass.of ? show(me.pass.value, "rating") : "–"}</td>
-                <td>{me.efficiency.of ? show(me.efficiency.value, "number") : "–"}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
+      <SortTable title="Match by match" one="match" several="matches" rows={mine} keyOf={(r) => `${r.match.video} ${r.match.team}`}
+        groups={[{ name: "Team", of: (r) => r.match.team }, { name: "Against", of: (r) => r.match.opponent || UNNAMED }]}
+        columns={[
+          ...(mine.some((x) => x.match.date) ? [{ name: "Date", of: (r: Mine) => r.match.date, show: (r: Mine) => date(r.match.date) || "–" }] : []),
+          { name: "Match", of: (r) => r.match.name, show: (r) => <button className="link text-left font-medium" title="Open this match" onClick={() => onOpenMatch(r.match.video)}>{r.match.name}</button> },
+          { name: "Team", of: (r) => r.match.team },
+          { name: "Against", of: (r) => r.match.opponent },
+          { name: "Touches", of: (r) => r.me.touches, total: (l) => sum(l, (r) => r.me.touches) },
+          { name: "Won", of: (r) => r.me.scored.count, total: (l) => sum(l, (r) => r.me.scored.count) },
+          { name: "Given away", of: (r) => r.me.gave.count, total: (l) => sum(l, (r) => r.me.gave.count) },
+          { name: "Won when involved", of: (r) => r.me.involved.value, show: (r) => pct(r.me.involved.value), total: (l) => pct(over(l, (r) => r.me.involved)) },
+          { name: "Pass", of: (r) => (r.me.pass.of ? r.me.pass.value : null), show: (r) => (r.me.pass.of ? show(r.me.pass.value, "rating") : "–"), total: (l) => show(over(l, (r) => r.me.pass), "rating") },
+          { name: "Attack eff.", of: (r) => (r.me.efficiency.of ? r.me.efficiency.value : null), show: (r) => (r.me.efficiency.of ? show(r.me.efficiency.value, "number") : "–"), total: (l) => show(over(l, (r) => r.me.efficiency), "number") },
+        ]} />
       <div className="flex flex-col gap-2">
         <label className="no-print flex items-center gap-1.5 self-start text-sm text-dim">
           Trend of
@@ -266,27 +291,18 @@ function Matches({ season, player, play }: { season: Season; player: PlayerRepor
         </label>
         <TrendChart title={`${player.name}: ${m.name.toLowerCase()}`} points={points} kind={m.kind} average={null} play={play} />
       </div>
-      <section className="card overflow-x-auto" aria-label="Against each opponent">
-        <h2 className="heading mb-1">Against each opponent</h2>
-        <p className="mb-2 text-xs text-dim">Rallies the team won in the matches this player touched the ball in. Scores are the last seen in each set.</p>
-        <table className="data text-sm">
-          <thead>
-            <tr>{["Opponent", "Matches", "Set scores", "Rallies won"].map((h) => <th key={h}>{h}</th>)}</tr>
-          </thead>
-          <tbody>
-            {opponents.map((o) => (
-              <tr key={o.name}>
-                <td className="font-medium">{o.name}</td>
-                <td>{o.matches}</td>
-                <td>{o.scores.map(([a, b]) => `${a}–${b}`).join(", ") || "–"}</td>
-                <td>
-                  <strong>{pct(o.of ? o.won / o.of : null)}</strong> <span className="text-xs text-dim">{o.won} of {o.of}</span>
-                </td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </section>
+      {met.length > 0 && (
+        <SortTable title="Against each opponent" one="opponent" several="opponents" rows={met} keyOf={(o) => `${o.team} ${o.name}`}
+          note="Rallies the team won in the matches this player touched the ball in. Scores are the last seen in each set."
+          groups={[{ name: "Team", of: (o) => o.team }, { name: "Opponent", of: (o) => o.name, each: ["team", "teams"] }]}
+          columns={[
+            { name: "Opponent", of: (o) => o.name, show: (o) => <span className="font-medium">{o.name}</span> },
+            { name: "Team", of: (o) => o.team },
+            { name: "Matches", of: (o) => o.matches, total: (l) => sum(l, (o) => o.matches) },
+            { name: "Set scores", of: (o) => o.scores.filter(([a, b]) => a > b).length - o.scores.filter(([a, b]) => a < b).length, show: (o) => o.scores.map(([a, b]) => `${a}–${b}`).join(", ") || "–" },
+            { name: "Rallies won", of: (o) => (o.of ? o.won / o.of : null), show: won, total: (l) => won({ won: sum(l, (o) => o.won), of: sum(l, (o) => o.of) }) },
+          ]} />
+      )}
     </>
   );
 }

@@ -6,11 +6,13 @@ use std::sync::{Arc, Mutex};
 use serde::Serialize;
 use tauri::{Manager, State as Shared};
 use ts_rs::TS;
-use vball_analyser::events::{Material, material, put_together, saved};
+use vball_analyser::events::{hear, Material, material_as_left, put_together, rally_model_path, saved_tracked};
+use vball_analyser::group;
 use vball_analyser::identify::camera;
 use vball_analyser::external::PlayerRow;
+use vball_analyser::reconstruct::hall;
 use vball_analyser::{interpolate, motion, versions};
-use vball_events::game::{Edit, Game};
+use vball_events::game::{Edit, Game, MADE};
 use vball_geometry::Camera;
 use vball_geometry::entry::CourtEntry;
 use vball_store::{Library, State};
@@ -29,8 +31,22 @@ pub struct MatchState {
     version: u64,
     /// Corrections that can be taken back.
     undoable: usize,
+    /// The set and score as the video starts, which may go on from another video.
+    starts: (u32, [u32; 2]),
     /// Left out if it is the version the screen already has.
     game: Option<Game>,
+}
+
+/// A video's rallies as the screen shows them: with the score counted through its
+/// whole match, and the match's numbers for the teams.
+fn shown(library: &Library, id: i64) -> Reply<((u32, [u32; 2]), Option<Game>)> {
+    let Some(mut found) = group::one(library, id).map_err(say)? else {
+        return Ok(((1, [0, 0]), None));
+    };
+    if let Some(game) = found.game.as_mut().filter(|_| found.part.turned) {
+        group::turn(game);
+    }
+    Ok((found.starts, found.game))
 }
 
 fn court_confirmed(library: &Library, id: i64) -> Reply<bool> {
@@ -45,11 +61,11 @@ fn court_confirmed(library: &Library, id: i64) -> Reply<bool> {
 pub fn game(handle: tauri::AppHandle, id: i64, have: u64) -> Reply<MatchState> {
     let app = handle.state::<App>();
     let library = lock(&app.library);
-    let version = library.game_version(id);
-    let game = if version == have {
-        None
+    let version = group::version(&library, id).map_err(say)?;
+    let (starts, game) = if version == have {
+        ((1, [0, 0]), None)
     } else {
-        saved(&library, id).map_err(say)?
+        shown(&library, id)?
     };
     // Analysed by an earlier version, or before the court was marked. Tried once
     // each time the app runs, so that a failure isn't repeated for ever.
@@ -63,14 +79,62 @@ pub fn game(handle: tauri::AppHandle, id: i64, have: u64) -> Reply<MatchState> {
         return Ok(MatchState {
             version,
             undoable: 0,
+            starts,
             game: None,
         });
     }
     Ok(MatchState {
         version,
         undoable: versions::undoable(&library, id).map_err(say)?,
+        starts,
         game,
     })
+}
+
+/// Matches put together by an older version of the app, or before their sound was
+/// listened to, are put together again. The corrections stay.
+pub fn catch_up(handle: &tauri::AppHandle) {
+    let app = handle.state::<App>();
+    let again = |library: &Library, id: i64| -> anyhow::Result<()> {
+        // A video that has been moved, or can't be read, keeps what it has.
+        let heard = saved_tracked(library, id)?.is_some() && hear(library, id).unwrap_or(false);
+        // The app may have been closed between listening and putting together.
+        let old = |library: &Library| {
+            let game = saved_tracked(library, id)?;
+            anyhow::Ok(game.is_some_and(|g| g.made < MADE || library.sound_is_newer(id)))
+        };
+        if !heard && !old(library)? {
+            return Ok(());
+        }
+        let Some(found) = material_as_left(library, id)? else {
+            return Ok(());
+        };
+        // The match may have been corrected, and so put together, meanwhile.
+        if heard || old(library)? {
+            lock(&app.matches).remove(&id);
+            put_together(library, id, &found)?;
+        }
+        Ok(())
+    };
+    // Without the rally finder there would be no rallies at all.
+    if !rally_model_path().exists() {
+        return;
+    }
+    let Ok(library) = own_library(&app) else {
+        return;
+    };
+    for entry in library.list().unwrap_or_default() {
+        let id = entry.video.id;
+        if entry.job.state != State::Done {
+            continue;
+        }
+        // Lost as the computer went down: who is who is worked out again too.
+        if library.lost(id).unwrap_or(false) {
+            crate::people::work_out(handle.clone(), id);
+        } else if let Err(e) = again(&library, id) {
+            eprintln!("bringing match {id} up to date: {e:#}");
+        }
+    }
 }
 
 pub(crate) fn built_from(app: &App, library: &Library, id: i64) -> Reply<Arc<Material>> {
@@ -83,7 +147,7 @@ pub(crate) fn built_from(app: &App, library: &Library, id: i64) -> Reply<Arc<Mat
     {
         return Ok(found.clone());
     }
-    let found = material(library, id)
+    let found = material_as_left(library, id)
         .map_err(say)?
         .ok_or("Mark the court first")?;
     let found = Arc::new(found);
@@ -93,10 +157,12 @@ pub(crate) fn built_from(app: &App, library: &Library, id: i64) -> Reply<Arc<Mat
 
 /// The match as the screen is to show it after a change.
 fn state(library: &Library, id: i64) -> Reply<MatchState> {
+    let (starts, game) = shown(library, id)?;
     Ok(MatchState {
-        version: library.game_version(id),
+        version: group::version(library, id).map_err(say)?,
         undoable: versions::undoable(library, id).map_err(say)?,
-        game: saved(library, id).map_err(say)?,
+        starts,
+        game,
     })
 }
 
@@ -106,6 +172,12 @@ fn state(library: &Library, id: i64) -> Reply<MatchState> {
 #[tauri::command(async)]
 pub fn game_edit(app: Shared<App>, id: i64, change: Edit) -> Reply<MatchState> {
     let library = own_library(&app)?;
+    let change = match change {
+        Edit::Rally { at_ms, served, won, void, why } if group::turned(&library, id).map_err(say)? => {
+            Edit::Rally { at_ms, served: served.map(group::other), won: won.map(group::other), void, why }
+        }
+        change => change,
+    };
     // Where the players stood in the match on screen, which is what was chosen from.
     let shown = versions::active(&library, id).map_err(say)?;
     let change = match &shown {
@@ -186,12 +258,23 @@ pub struct Scene {
 #[tauri::command(async)]
 pub fn scene(app: Shared<App>, id: i64, from_ms: i64, to_ms: i64) -> Reply<Scene> {
     let library = own_library(&app)?;
-    let fill = versions::interpolating(&library, id, "people").map_err(say)?;
-    let moving = versions::moving(&library, id).map_err(say)?;
-    let keyed = versions::keyframes(&library, id).map_err(say)?;
+    let mut scene = scene_in(&app, &library, id, from_ms, to_ms)?;
+    if group::turned(&library, id).map_err(say)? {
+        for spot in &mut scene.spots {
+            spot.team = group::other(spot.team);
+        }
+    }
+    Ok(scene)
+}
+
+/// The same with the teams numbered as the video has them.
+fn scene_in(app: &App, library: &Library, id: i64, from_ms: i64, to_ms: i64) -> Reply<Scene> {
+    let fill = versions::interpolating(library, id, "people").map_err(say)?;
+    let moving = versions::moving(library, id).map_err(say)?;
+    let keyed = versions::keyframes(library, id).map_err(say)?;
     let video = library.get(id).map_err(say)?.video;
     let aspect = video.height as f32 / video.width as f32;
-    if let Some(x) = versions::active(&library, id).map_err(say)? {
+    if let Some(x) = versions::active(library, id).map_err(say)? {
         let mut rows = std::borrow::Cow::Borrowed(&x.players);
         if fill {
             interpolate::player_rows(rows.to_mut(), aspect);
@@ -199,11 +282,11 @@ pub fn scene(app: Shared<App>, id: i64, from_ms: i64, to_ms: i64) -> Reply<Scene
         if !keyed.people.is_empty() {
             let camera = match versions::camera_of(&x, video.width.into(), video.height.into()) {
                 Some(camera) => Some(camera),
-                None => camera(&library, id).map_err(say)?,
+                None => camera(library, id).map_err(say)?,
             };
             keyed.over_rows(rows.to_mut(), camera.as_ref());
         }
-        let mut scene = scene_of(&library, id, &x, &rows, from_ms, to_ms);
+        let mut scene = scene_of(library, id, &x, &rows, from_ms, to_ms);
         if moving.0 || moving.1 {
             let team_of: HashMap<u32, u8> = x.people.iter().filter_map(|p| Some((p.id, p.team?))).collect();
             let near = rows.iter().filter(|p| around(p.t_ms, from_ms, to_ms));
@@ -215,7 +298,7 @@ pub fn scene(app: Shared<App>, id: i64, from_ms: i64, to_ms: i64) -> Reply<Scene
         }
         return Ok(scene);
     }
-    let found = built_from(&app, &library, id)?;
+    let found = built_from(app, library, id)?;
     let mut players = std::borrow::Cow::Borrowed(&found.players);
     if fill {
         interpolate::players(players.to_mut(), aspect);
@@ -329,7 +412,7 @@ fn scene_of(library: &Library, id: i64, x: &versions::External, players: &[Playe
             [cx, cy]
         });
     Scene {
-        net_m: 2.43,
+        net_m: hall::net_height(library, id).unwrap_or(2.43),
         camera,
         spots,
         glide: false,

@@ -2,8 +2,8 @@
 
 export type Reading = { 
 /**
- * The video being read now, and how many of its touches are done of how
- * many; both 0 while it starts.
+ * The video being read now, and how many of its touches or pictures are
+ * done of how many; both 0 while it starts.
  */
 video: number | null, done: number, total: number, waiting: number[], 
 /**

@@ -26,7 +26,12 @@ export type Subject = PlayerReport | TeamReport;
 /** Touches it takes before a skill's score is shown. */
 export const ENOUGH = 3;
 
-export const signed = (v: number | null | undefined) => (v == null ? "–" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}`);
+/** With its sign, unless it rounds to nothing. */
+export const signed = (v: number | null | undefined) => {
+  if (v == null) return "–";
+  const text = Math.abs(v).toFixed(2);
+  return Number(text) === 0 ? text : `${v > 0 ? "+" : "-"}${text}`;
+};
 
 /** How many touches of one kind. */
 export const touchesOf = (s: Subject, action: Action) => s.doing.find((d) => d.action === action)?.touches.count ?? 0;

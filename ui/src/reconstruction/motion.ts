@@ -3,6 +3,7 @@
 
 import { Vector3 } from "three";
 import type { Body } from "../bindings/Body";
+import { TURNED, type Turned } from "./turns";
 
 /** The points of a pose, in the order they are kept (see the analyser). */
 export const J = {
@@ -19,18 +20,21 @@ export type Pose = {
   at: [number, number];
   /** How far their feet are off the floor. */
   lift: number;
+  /** Which way each bone is turned, where that is known (see turns.ts). */
+  quats: Float32Array;
+  turned: boolean;
   /** Not seen then: their movement is worked out from around it. */
   predicted: boolean;
 };
 
-export const emptyPose = (): Pose => ({ joints: new Float32Array(POINTS * 3), at: [0, 0], lift: 0, predicted: false });
+export const emptyPose = (): Pose => ({ joints: new Float32Array(POINTS * 3), quats: new Float32Array(TURNED * 4), turned: false, at: [0, 0], lift: 0, predicted: false });
 
 /** Readings further apart than this aren't bridged. */
 const GAP = 700;
 /** A body is held this long before its first reading and after its last. */
 const HOLD = 250;
 
-type Frame = Body["frames"][number];
+type Frame = Turned;
 /** Whether the movement between two readings can be filled in: close enough in
  *  time, and no further than anyone gets (else one number is on two people). */
 const joined = (a: Frame, b: Frame) =>
@@ -49,7 +53,7 @@ function upTo(length: number, time: (i: number) => number, t: number) {
 
 /** Puts `body`'s pose at `ms` in `out`; false if they weren't seen around then. */
 export function poseAt(body: Body, ms: number, out: Pose): boolean {
-  const frames = body.frames;
+  const frames: Frame[] = body.frames;
   const after = upTo(frames.length, i => frames[i].t_ms, ms);
   const a = frames[after - 1], b = frames[after];
   let from = a, to = b, u = 0;
@@ -74,16 +78,56 @@ export function poseAt(body: Body, ms: number, out: Pose): boolean {
   }
   for (const c of [0, 1]) out.at[c] = curve(before.at[c], from.at[c], to.at[c], beyond.at[c]);
   out.lift = Math.max(0, curve(before.lift, from.lift, to.lift, beyond.lift));
+  const [q0, q1, q2, q3] = [before.quats, from.quats, to.quats, beyond.quats];
+  out.turned = !!(q0 && q1 && q2 && q3);
+  if (q0 && q1 && q2 && q3) {
+    for (let i = 0; i < TURNED * 4; i += 4) {
+      let long = 0;
+      for (let c = i; c < i + 4; c++) {
+        out.quats[c] = curve(q0[c], q1[c], q2[c], q3[c]);
+        long += out.quats[c] ** 2;
+      }
+      long = Math.sqrt(long) || 1;
+      for (let c = i; c < i + 4; c++) out.quats[c] /= long;
+    }
+  }
   out.predicted = (u < 0.5 ? from : to).sure === 0;
   return true;
+}
+
+/** `ms`, or the nearest time to it that `body` was read at, for someone who is
+ *  to be there throughout: they stand as they were last seen, or next are. */
+export function heldAt(body: Body, ms: number) {
+  const { frames } = body;
+  const after = upTo(frames.length, i => frames[i].t_ms, ms);
+  const a: Frame | undefined = frames[after - 1], b: Frame | undefined = frames[after];
+  if (a && b && joined(a, b)) return ms;
+  return (a && (!b || ms - a.t_ms <= b.t_ms - ms) ? a : b)?.t_ms ?? ms;
 }
 
 export const point = (pose: Pose, i: number, out = new Vector3()) => out.fromArray(pose.joints, i * 3);
 
 /** The height of the middle of the hips, the lowest foot on the floor. */
 export function hipHeight(pose: Pose) {
-  const z = (i: number) => pose.joints[i * 3 + 2];
-  return pose.lift - Math.min(z(J.lAnkle) - 0.08, z(J.rAnkle) - 0.08, z(J.lToe) - 0.02, z(J.rToe) - 0.02, z(J.lHeel) - 0.03, z(J.rHeel) - 0.03);
+  return pose.lift - sole(pose.joints);
+}
+
+/** How far below the middle of the hips the soles are, in the units of
+ *  `joints` (`unit` to the metre): the lowest of them, but handed over
+ *  gradually from one to the next as the feet roll, so that the body doesn't
+ *  bob each time another is lowest. */
+export function sole(joints: ArrayLike<number>, unit = 1) {
+  const z = (i: number) => joints[i * 3 + 2];
+  const soles = [z(J.lAnkle) - 0.08 * unit, z(J.rAnkle) - 0.08 * unit, z(J.lToe) - 0.02 * unit, z(J.rToe) - 0.02 * unit,
+    z(J.lHeel) - 0.03 * unit, z(J.rHeel) - 0.03 * unit];
+  const low = Math.min(...soles);
+  let sum = 0, total = 0;
+  for (const s of soles) {
+    const w = Math.exp(-(s - low) / (0.012 * unit));
+    sum += w * s;
+    total += w;
+  }
+  return sum / total;
 }
 
 export type Ball = [number, [number, number, number]][];

@@ -4351,7 +4351,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
- "png",
+ "nalgebra",
  "serde",
  "serde_json",
  "ts-rs",
@@ -4458,6 +4458,7 @@ dependencies = [
  "anyhow",
  "serde",
  "serde_json",
+ "ts-rs",
 ]
 
 [[package]]

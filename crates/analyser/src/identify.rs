@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use vball_geometry::Camera;
 use vball_geometry::entry::{CourtEntry, fit};
 use vball_identity::{Example, Person, Settings, Sighting, Who, identify as name_everyone};
-use vball_store::{Library, Note};
+use vball_store::{Library, Note, State};
 
 /// What is saved beside the answers for each sighting.
 #[derive(Serialize, Deserialize, Default, Debug)]
@@ -59,6 +59,13 @@ pub fn camera(library: &Library, id: i64) -> Result<Option<Camera>> {
     let video = library.get(id)?.video;
     let (camera, _) = fit(&entry, video.width as f64, video.height as f64)?;
     Ok(Some(camera.camera))
+}
+
+/// Whether a video is part way through being analysed, its tracks still being
+/// added to. Anything worked out from them then would be out of date with the
+/// next segment.
+pub(crate) fn unfinished(library: &Library, id: i64) -> Result<bool> {
+    Ok(library.get(id)?.job.state == State::Running && library.identity_version(id) == 0)
 }
 
 fn iou(a: [f32; 4], b: [f32; 4]) -> f32 {
@@ -281,6 +288,8 @@ pub fn forget_name(library: &mut Library, id: i64, side: u8, name: &str) -> Resu
     if gone.is_empty() {
         return Ok(());
     }
+    // While it is still known which numbers were theirs.
+    crate::recognise::forget(library, id, &gone)?;
     let found = sightings(library, id)?;
     let mut who = Vec::with_capacity(found.all.len());
     for &(n, rows) in &found.segments {

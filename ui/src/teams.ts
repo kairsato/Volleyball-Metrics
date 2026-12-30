@@ -8,6 +8,22 @@ export function useTeamName() {
   return (team: number) => names[team - 1] ?? `Team ${team}`;
 }
 
+/** Whether teams 1 and 2 of what is on screen are ignored: their players aren't boxed, named or listed. */
+export type Ignoring = [boolean, boolean];
+export const TeamsIgnored = createContext<Ignoring>([false, false]);
+
+export function useIgnored() {
+  const ignored = useContext(TeamsIgnored);
+  return {
+    /** Whether a team (1 or 2; 0 if not known) is ignored. */
+    ignored: (team: number) => ignored[team - 1] ?? false,
+    only: onlyTeam(ignored),
+  };
+}
+
+/** The team that counts when the other is ignored, or 0. */
+export const onlyTeam = ([one, two]: Ignoring) => (one === two ? 0 : one ? 2 : 1);
+
 /** Where teams 1 and 2 are in the picture just now ("left side", "near end"), or "" if not known. */
 export const TeamSides = createContext<string[]>(["", ""]);
 

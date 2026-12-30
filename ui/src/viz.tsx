@@ -4,7 +4,8 @@ import type { Clip } from "./bindings/Clip";
 import type { Figure } from "./bindings/Figure";
 import type { PlayedAt } from "./bindings/PlayedAt";
 import { CourtLines, Graph, type Names, pct, place, type Play, Table } from "./charts";
-import { many } from "./skills";
+import { many, signed } from "./skills";
+import { distance } from "./units";
 
 export const every = (f: Figure) => [...f.clips, ...f.rest];
 
@@ -328,7 +329,7 @@ export function CourtSpots({ title, note, spots, colourOf, sayOf, keys, name, pl
       note={note}
       table={<Table head={["Player", "What", "From the left", "From the net"]} rows={spots.map((s) => {
         const [x, y] = place(s.at, s.at[1] > 9);
-        return [name(s.player), sayOf(s), `${x.toFixed(1)} m`, `${(y - 9).toFixed(1)} m`];
+        return [name(s.player), sayOf(s), distance(x), distance(y - 9)];
       })} />}
     >
       {spots.length === 0 ? (
@@ -365,7 +366,7 @@ export function CourtSpots({ title, note, spots, colourOf, sayOf, keys, name, pl
 
 export type Kind = "share" | "rating" | "number";
 export const show = (v: number | null | undefined, kind: Kind) =>
-  v == null ? "–" : kind === "share" ? pct(v) : kind === "rating" ? v.toFixed(2) : `${v >= 0 ? "+" : ""}${v.toFixed(2)}`;
+  v == null ? "–" : kind === "share" ? pct(v) : kind === "rating" ? v.toFixed(2) : signed(v);
 
 export type TrendPoint = { label: string; figure: Figure };
 
@@ -424,7 +425,7 @@ export function TrendChart({ title, points, kind, average, play }: { title: stri
             <rect x={x(i) - 14} y={top} width={28} height={H - top - bottom} fill="transparent" />
             {p.figure.low != null && p.figure.high != null && <line x1={x(i)} x2={x(i)} y1={y(p.figure.low)} y2={y(p.figure.high)} stroke="var(--chart1)" strokeWidth={1.5} opacity={0.5} />}
             {p.figure.value != null && <circle cx={x(i)} cy={y(p.figure.value)} r={4.5} fill="var(--chart1)" stroke="var(--panel)" strokeWidth={2} />}
-            <text x={x(i)} y={H - 12} textAnchor="middle" className="tick">{p.label.slice(0, 10)}</text>
+            <text x={x(i)} y={H - 12} textAnchor="middle" className="tick">{p.label.slice(0, 12)}</text>
           </g>
         ))}
       </svg>

@@ -12,7 +12,8 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use tauri::State as Shared;
 use ts_rs::TS;
-use vball_analyser::season::seen;
+use vball_analyser::group;
+use vball_analyser::season::ignored;
 use vball_analyser::technique::{self as poses, Touched};
 use vball_stats::Member;
 use vball_stats::technique::{Analysis, Motion, analyse, steadied};
@@ -21,9 +22,42 @@ use vball_vision::manifest::Manifest;
 use crate::people::own_library;
 use crate::{App, Folders, Reply, jobs, lock, say};
 
-/// Reads the poses of one video at a time, in a program of their own.
-#[derive(Default)]
+/// What is read from videos in the background.
+#[derive(Clone, Copy)]
+pub enum Reads {
+    /// The poses around each touch.
+    Poses,
+    /// How players look, to know them in other matches.
+    Players,
+}
+
+impl Reads {
+    fn flag(self) -> &'static str {
+        match self {
+            Reads::Poses => "--technique",
+            Reads::Players => "--recognise",
+        }
+    }
+
+    fn available(self, models: &Path) -> bool {
+        match self {
+            Reads::Poses => poses::available(models),
+            Reads::Players => vball_analyser::recognise::available(models),
+        }
+    }
+
+    fn trouble(self) -> String {
+        let what = match self {
+            Reads::Poses => "Reading the poses",
+            Reads::Players => "Looking at the players",
+        };
+        format!("{what} stopped with an error. Its log is in the library folder, under logs")
+    }
+}
+
+/// Reads one video at a time, in a program of its own.
 pub struct Reader {
+    what: Reads,
     /// Videos waiting, first first.
     waiting: VecDeque<i64>,
     running: Option<Running>,
@@ -48,6 +82,29 @@ impl Running {
 }
 
 impl Reader {
+    pub fn new(what: Reads) -> Reader {
+        Reader { what, waiting: VecDeque::new(), running: None, failed: BTreeMap::new(), held: false }
+    }
+
+    /// How far it has got.
+    pub fn progress(&self) -> Reading {
+        let (done, total) = self.running.as_ref().map_or((0, 0), |r| *lock(&r.said));
+        Reading {
+            video: self.running.as_ref().map(|r| r.id),
+            done,
+            total,
+            waiting: self.waiting.iter().copied().collect(),
+            failed: self.failed.iter().map(|(&id, why)| (id, why.clone())).collect(),
+            held: self.held,
+        }
+    }
+
+    /// Tries again a video that couldn't be read.
+    pub fn retry(&mut self, id: i64) {
+        self.failed.remove(&id);
+        self.want(id);
+    }
+
     /// Puts a video in the queue, unless it is already there or couldn't be read.
     pub fn want(&mut self, id: i64) {
         let there = self.running.as_ref().is_some_and(|r| r.id == id) || self.waiting.contains(&id);
@@ -67,6 +124,15 @@ impl Reader {
         self.failed.remove(&id);
     }
 
+    /// Stops reading, and forgets every video asked for, as when the library is replaced.
+    pub fn clear(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.stop();
+        }
+        self.waiting.clear();
+        self.failed.clear();
+    }
+
     /// Moves the queue on. While a video is being analysed reading waits: both
     /// want the graphics card, and analysis reads technique itself when done.
     pub fn step(&mut self, library: &Path, folders: &Folders, analysing: bool) {
@@ -84,17 +150,17 @@ impl Reader {
                 Ok(None) => return,
                 ended => {
                     if !ended.is_ok_and(|status| status.is_some_and(|s| s.success())) {
-                        self.failed.insert(running.id, "Reading the poses stopped with an error. Its log is in the library folder, under logs".into());
+                        self.failed.insert(running.id, self.what.trouble());
                     }
                     self.running = None;
                 }
             }
         }
-        if analysing || !poses::available(&folders.models) {
+        if analysing || !self.what.available(&folders.models) {
             return;
         }
         if let Some(id) = self.waiting.pop_front() {
-            match start(library, folders, id) {
+            match start(library, folders, id, self.what) {
                 Ok(running) => self.running = Some(running),
                 Err(e) => {
                     self.failed.insert(id, format!("{e:#}"));
@@ -104,9 +170,9 @@ impl Reader {
     }
 }
 
-fn start(library: &Path, folders: &Folders, id: i64) -> Result<Running> {
+fn start(library: &Path, folders: &Folders, id: i64, what: Reads) -> Result<Running> {
     let mut command = jobs::analyser(library, folders, id)?;
-    command.arg("--technique").stdout(Stdio::piped());
+    command.arg(what.flag()).stdout(Stdio::piped());
     let mut child = command.spawn().context("starting the analyser")?;
     let said = Arc::new(Mutex::new((0, 0)));
     if let Some(out) = child.stdout.take() {
@@ -114,7 +180,7 @@ fn start(library: &Path, folders: &Folders, id: i64) -> Result<Running> {
         std::thread::spawn(move || {
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 let words: Vec<&str> = line.split_whitespace().collect();
-                if let ["technique", done, total] = words[..]
+                if let ["technique" | "faces", done, total] = words[..]
                     && let (Ok(done), Ok(total)) = (done.parse(), total.parse())
                 {
                     *lock(&said) = (done, total);
@@ -167,10 +233,10 @@ fn no_model(models: &Path) -> Option<String> {
     Some(format!("The model that reads poses, {file}, isn't in the models folder"))
 }
 
-/// The touches of these videos, by one player if `key` says so, with what their
-/// poses show. Videos with poses still to read are put in the queue.
+/// The touches of these videos, by one player if `keys` says so, with what their
+/// poses show. Someone on several teams has a key on each. Videos with poses still to read are put in the queue.
 #[tauri::command(async)]
-pub fn technique(app: Shared<App>, videos: Vec<i64>, key: Option<u32>) -> Reply<TechniqueState> {
+pub fn technique(app: Shared<App>, videos: Vec<i64>, keys: Option<Vec<u32>>) -> Reply<TechniqueState> {
     let library = own_library(&app)?;
     let models = app.folders().models;
     let problem = no_model(&models);
@@ -181,15 +247,29 @@ pub fn technique(app: Shared<App>, videos: Vec<i64>, key: Option<u32>) -> Reply<
         let Ok(entry) = library.get(id) else {
             continue;
         };
-        let who: HashMap<u16, Member> = seen(&library, id, [1, 2])
+        let parts = library.parts(id).map_err(say)?;
+        let who: HashMap<u16, Member> = group::seen(&library, &parts)
             .map_err(say)?
             .into_iter()
+            .zip(&parts)
+            .filter(|(_, p)| p.video == id)
+            .flat_map(|(seen, _)| seen)
             .map(|s| (s.local, s.member))
             .collect();
+        // Asked about nobody in particular, a team that is ignored is left out.
+        let ignored = ignored(&library, parts[0].video).map_err(say)?;
+        let nobody = group::suffix(&library, id).map_err(say)?;
+        let wanted = |t: &Touched| {
+            let member = who.get(&t.person);
+            match &keys {
+                Some(keys) => member.is_some_and(|m| keys.contains(&m.key)),
+                None => member.is_none_or(|m| !ignored[usize::from(m.team) - 1]),
+            }
+        };
         let theirs: Vec<Touched> = poses::touches(&library, id)
             .map_err(say)?
             .into_iter()
-            .filter(|t| key.is_none_or(|k| who.get(&t.person).is_some_and(|m| m.key == k)))
+            .filter(wanted)
             .collect();
         let unread = if problem.is_none() {
             poses::unread(&library, id, &models, &theirs).map_err(say)?
@@ -205,7 +285,7 @@ pub fn technique(app: Shared<App>, videos: Vec<i64>, key: Option<u32>) -> Reply<
                 video: id,
                 touch,
                 key: member.map_or(0, |m| m.key),
-                name: member.map_or_else(|| format!("#{}", touch.person), |m| m.name.clone()),
+                name: member.map_or_else(|| format!("#{}{nobody}", touch.person), |m| m.name.clone()),
                 analysis,
             });
         }
@@ -224,8 +304,8 @@ pub fn technique(app: Shared<App>, videos: Vec<i64>, key: Option<u32>) -> Reply<
 
 #[derive(Serialize, TS)]
 pub struct Reading {
-    /// The video being read now, and how many of its touches are done of how
-    /// many; both 0 while it starts.
+    /// The video being read now, and how many of its touches or pictures are
+    /// done of how many; both 0 while it starts.
     #[ts(type = "number | null")]
     video: Option<i64>,
     done: usize,
@@ -241,24 +321,13 @@ pub struct Reading {
 
 #[tauri::command]
 pub fn technique_progress(app: Shared<App>) -> Reading {
-    let reader = lock(&app.reader);
-    let (done, total) = reader.running.as_ref().map_or((0, 0), |r| *lock(&r.said));
-    Reading {
-        video: reader.running.as_ref().map(|r| r.id),
-        done,
-        total,
-        waiting: reader.waiting.iter().copied().collect(),
-        failed: reader.failed.iter().map(|(&id, why)| (id, why.clone())).collect(),
-        held: reader.held,
-    }
+    lock(&app.reader).progress()
 }
 
 /// Tries again a video that couldn't be read.
 #[tauri::command]
 pub fn technique_retry(app: Shared<App>, id: i64) {
-    let mut reader = lock(&app.reader);
-    reader.failed.remove(&id);
-    reader.want(id);
+    lock(&app.reader).retry(id);
 }
 
 /// One touch to go through picture by picture.

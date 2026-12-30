@@ -119,6 +119,9 @@ pub struct Check {
     /// The moment it was measured at.
     #[ts(type = "number")]
     pub at_ms: i64,
+    /// How far past its limit, from 0 (on it) to 1 (as far as matters); none
+    /// when there is nothing to fix or it isn't measured that finely.
+    pub miss: Option<f32>,
     pub ghost: Vec<Ghost>,
 }
 
@@ -554,6 +557,7 @@ impl Finding {
             advice: advice.into(),
             drill: self.drill.into(),
             at_ms: self.at_ms,
+            miss: None,
             ghost,
         }
     }

@@ -8,10 +8,12 @@ mod figures;
 mod identify;
 mod label;
 mod matches;
+mod periods;
 mod rallies;
 mod run;
 mod score;
 mod stress;
+mod recognise;
 mod technique;
 mod track;
 
@@ -19,6 +21,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use vball_analyser::highlight::{ExportOptions, Shape, make};
 use vball_vision::manifest::Manifest;
 use vball_vision::runtime::Device;
 
@@ -82,12 +85,16 @@ enum Command {
     /// Train the rally finder on videos whose rallies were marked by hand.
     TrainRallies {
         /// Names from `data/videos.toml`. Never use a video it is scored on.
-        #[arg(required_unless_present = "corrected")]
+        #[arg(required_unless_present_any = ["corrected", "truth"])]
         videos: Vec<String>,
         /// Learn from every match you have corrected in the library too. Point
         /// `--library` at the app's library for those.
         #[arg(long)]
         corrected: bool,
+        /// Learn from every match in the library with rallies marked in this file, such
+        /// as `data/m2/periods.json`, and from those where the referee's whistle was heard.
+        #[arg(long)]
+        truth: Option<PathBuf>,
         #[arg(long, default_value = "data/library")]
         library: PathBuf,
         #[arg(long)]
@@ -105,6 +112,20 @@ enum Command {
         courts: Option<PathBuf>,
         #[arg(long, default_value_os_t = vball_analyser::events::rally_model_path())]
         model: PathBuf,
+    },
+    /// The rallies, warm-up, breaks and time after the match in analysed videos. Saves
+    /// nothing but what it hears in the video's sound, which is kept for next time.
+    Periods {
+        /// Numbers in the library; every analysed video if none are given.
+        videos: Vec<i64>,
+        #[arg(long, default_value = "data/library")]
+        library: PathBuf,
+        /// What was seen by watching, to score against, such as `data/m2/periods.json`.
+        #[arg(long)]
+        truth: Option<PathBuf>,
+        /// Every rally's start and end as well, in seconds.
+        #[arg(long)]
+        list: bool,
     },
     /// Rallies, serves and score of an analysed video.
     Match {
@@ -253,6 +274,22 @@ enum Command {
         /// Also write everything found to this file, for looking into it.
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Measure the players of a video to know them again, or, with no video, say
+    /// how well each match's named players are guessed from the other matches.
+    Recognise {
+        /// The video's number in the library, or the end of its file name.
+        video: Option<String>,
+        #[arg(long, default_value = "data/library")]
+        library: PathBuf,
+        #[arg(long, value_enum, default_value_t = DeviceArg::Directml)]
+        device: DeviceArg,
+        /// Folder holding NVIDIA's CUDA and cuDNN libraries, for `--device cuda`.
+        #[arg(long, default_value = "training/.venv/Lib/site-packages/nvidia")]
+        nvidia_dir: PathBuf,
+        /// Guess from at most this many other matches.
+        #[arg(long, default_value_t = 1000)]
+        most: usize,
     },
     /// Work out who is who in an analysed video, and score it if asked.
     Identify {
@@ -417,6 +454,10 @@ fn main() -> Result<()> {
             details,
             out,
         ),
+        Command::Recognise { video: Some(video), library, device, nvidia_dir, .. } => {
+            recognise::read(&video, &library, &root.models(), device.into(), &root.join(nvidia_dir))
+        }
+        Command::Recognise { video: None, library, most, .. } => recognise::check(&library, most),
         Command::Coach { team, library } => figures::coach(&library, &team),
         Command::Cut {
             video,
@@ -428,34 +469,36 @@ fn main() -> Result<()> {
             blur,
         } => {
             let (library, id) = matches::find(&root, &video, &library, None)?;
-            let clip = vball_stats::Clip {
+            let shot = vball_store::Shot {
                 video: id,
                 from_ms: (from * 1000.0) as i64,
                 to_ms: (to * 1000.0) as i64,
+                title: String::new(),
             };
-            let options = vball_analyser::highlight::Options {
-                vertical,
-                overlays: true,
+            let options = ExportOptions {
+                shape: if vertical { Shape::Tall } else { Shape::Whole },
                 blur,
-                models: root.models(),
+                ..ExportOptions::default()
             };
-            vball_analyser::highlight::make(&library, &[clip], &out, &options)?;
+            make(&library, &[shot], &out, &options, &root.models(), &mut |_| true)?;
             println!("written to {}", out.display());
             Ok(())
         }
         Command::TrainRallies {
             videos,
             corrected,
+            truth,
             library,
             courts,
             out,
-        } => rallies::train(&root, &library, courts, &videos, corrected, &out),
+        } => rallies::train(&root, &library, courts, &videos, corrected, truth, &out),
         Command::Rallies {
             videos,
             library,
             courts,
             model,
         } => rallies::evaluate(&root, &library, courts, &videos, &model),
+        Command::Periods { videos, library, truth, list } => periods::run(&library, &videos, truth, list),
         Command::Match {
             video,
             library,

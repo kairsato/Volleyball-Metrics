@@ -11,6 +11,10 @@ version: number,
  */
 undoable: number, 
 /**
+ * The set and score as the video starts, which may go on from another video.
+ */
+starts: [number, [number, number]], 
+/**
  * Left out if it is the version the screen already has.
  */
 game: Game | null, };

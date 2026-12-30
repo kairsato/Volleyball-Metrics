@@ -18,4 +18,9 @@ advice: string, drill: string,
 /**
  * The moment it was measured at.
  */
-at_ms: number, ghost: Array<Ghost>, };
+at_ms: number, 
+/**
+ * How far past its limit, from 0 (on it) to 1 (as far as matters); none
+ * when there is nothing to fix or it isn't measured that finely.
+ */
+miss: number | null, ghost: Array<Ghost>, };

@@ -1,10 +1,11 @@
-import { type PointerEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent, type RefObject, useEffect, useMemo, useRef, useState } from "react";
 import { type Action, api } from "./api";
 import type { Entry } from "./bindings/Entry";
 import type { Line } from "./bindings/Line";
 import type { MatchPreview } from "./bindings/MatchPreview";
 import { clock, describe, percent } from "./format";
 import { Icon } from "./icons";
+import { date } from "./units";
 
 type Props = {
   entry: Entry;
@@ -13,6 +14,9 @@ type Props = {
   onOpen: () => void;
   onControl: (action: Action) => void;
   onResult: (winner: number | null) => Promise<void>;
+  /** Starts picking videos to make one match with this one. */
+  onGroup?: () => void;
+  pick?: Picking;
 };
 
 /** The match screen fills unnamed sides with "Team 1" and "Team 2". */
@@ -25,7 +29,7 @@ const STAY = 3;
 type Moment = { at: number; until: number; label: string };
 
 /** The longest rallies in playing order, or moments spread through an unscored video. */
-function highlights(rallies: MatchPreview["rallies"], length: number): Moment[] {
+export function highlights(rallies: MatchPreview["rallies"], length: number): Moment[] {
   const played = rallies
     .flatMap((r, i) => r ? [{ from: r[0] / 1000, length: (r[1] - r[0]) / 1000, number: i + 1 }] : [])
     .sort((a, b) => b.length - a.length)
@@ -38,8 +42,87 @@ function highlights(rallies: MatchPreview["rallies"], length: number): Moment[] 
   });
 }
 
+/** Won or lost by the team that is named, if just one is: as the user said, or else by the score. */
+export function resultOf(line: Line | undefined, preview: MatchPreview | null, done: boolean) {
+  const teams = line ? namedTeams(line) : [];
+  const side = teams.filter(Boolean).length === 1 && !line?.info.practice ? (teams[0] ? 1 : 2) : null;
+  // With its points first.
+  const outcome = (winner?: number | null) => (winner ? (winner === side ? "Won" : "Lost") : "");
+  const points = (preview?.sets ?? []).map((s) => (side === 2 ? [s[1], s[0]] : s).join("–")).join(", ");
+  const counted = !points ? "" : preview?.winner ? `${preview.sure ? "" : "Probably "}${outcome(preview.winner)}`.replace(/ (.)/, (c) => c.toLowerCase()) : "Level";
+  const said = line?.winner ?? null;
+  const lead = said ?? preview?.winner;
+  return {
+    side,
+    said,
+    points,
+    counted,
+    text: !side || !done ? "" : said ? outcome(said) : counted,
+    // A score that says otherwise than the user did is wrong somewhere, so it isn't shown.
+    shown: !said || said === preview?.winner ? points : "",
+    mark: lead ? (lead === side ? "won" : "lost") : "level",
+  };
+}
+export type Result = ReturnType<typeof resultOf>;
+
+/** Says who won, or leaves it to the score. */
+export function ResultPicker({ team, result, done, saving, save }: { team: string; result: Result; done: boolean; saving: boolean; save: (winner: number | null) => void }) {
+  const { side, said, counted, points } = result;
+  if (!side) return null;
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <strong className="wrap-anywhere">{team}</strong>
+        <div className="tabs text-xs text-text" role="group" aria-label="Match result">
+          {([["Auto", null], ["Won", side], ["Lost", 3 - side]] as const).map(([text, value]) => (
+            <button key={text} className="tab" aria-pressed={said === value} disabled={saving} onClick={() => save(value)}>{text}</button>
+          ))}
+        </div>
+      </div>
+      {done && <p className="text-xs text-white/75">{counted ? `By the score: ${counted.toLowerCase()}, ${points}.` : "Auto needs the rallies, and none have been found."}</p>}
+    </div>
+  );
+}
+
+/** Closes a card's panel when something else is pressed. */
+export function useOutside(box: RefObject<HTMLElement | null>, open: boolean, close: () => void) {
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => {
+      if (!box.current?.contains(e.target as Node)) close();
+    };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+    };
+  }, [open]);
+}
+
+/** Whether a card is on or near the screen: only those hold a video open. */
+export function useNear(box: RefObject<HTMLElement | null>) {
+  const [near, setNear] = useState(false);
+  useEffect(() => {
+    const seen = new IntersectionObserver(([e]) => setNear(e.isIntersecting), { rootMargin: "300px" });
+    seen.observe(box.current!);
+    return () => seen.disconnect();
+  }, []);
+  return near;
+}
+
+/** While videos are being picked for a group, the whole card is what picks it. */
+export type Picking = { on: boolean; toggle: () => void };
+export function PickOver({ name, pick }: { name: string; pick: Picking }) {
+  return (
+    <button className="preview-pick" aria-pressed={pick.on} aria-label={`Pick ${name}`} onClick={pick.toggle}>
+      <span className="preview-tick">{pick.on && <Icon name="check" size={18} />}</span>
+    </button>
+  );
+}
+
 /** Pointing at the picture plays highlights. The bottom strip seeks through the match. */
-export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }: Props) {
+export function Preview({ entry, line, duplicate, onOpen, onControl, onResult, onGroup, pick }: Props) {
   const { id, name, duration_s: length, width, height, fps } = entry.video;
   const { state } = entry.job;
   const done = state === "done";
@@ -47,13 +130,12 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
   const teams = line ? namedTeams(line) : [];
   const named = teams.filter(Boolean);
   const practice = line?.info.practice;
-  const side = named.length === 1 && !practice ? (teams[0] ? 1 : 2) : null;
   const box = useRef<HTMLLIElement>(null);
   const video = useRef<HTMLVideoElement>(null);
   const details = useRef<HTMLButtonElement>(null);
   const step = useRef(0);
   const wait = useRef<number>(undefined);
-  const [near, setNear] = useState(false);
+  const near = useNear(box);
   const [src, setSrc] = useState<string | null>(null);
   const [drawn, setDrawn] = useState(false);
   const [on, setOn] = useState(false);
@@ -65,13 +147,8 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const still = length * 0.25;
-
-  // Only cards on or near the screen hold a video open.
-  useEffect(() => {
-    const seen = new IntersectionObserver(([e]) => setNear(e.isIntersecting), { rootMargin: "300px" });
-    seen.observe(box.current!);
-    return () => seen.disconnect();
-  }, []);
+  const result = resultOf(line, preview, done);
+  const { side } = result;
 
   useEffect(() => {
     if (!near) return void setSrc(null);
@@ -84,16 +161,15 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
     // A finished analysis may have made a copy to play instead.
   }, [id, near, done]);
 
-  // A single named side needs the score even before the first hover.
-  const needScore = side !== null && line?.winner == null;
-  const loadPreview = done && near && (needScore || on);
+  // A single named side shows its result even before the first hover.
+  const loadPreview = done && near && (side !== null || on);
   useEffect(() => {
     if (!done) return setPreview(null);
     if (preview || !loadPreview) return;
     let live = true;
     api.matchPreview(id).then(
       (data) => live && setPreview(data),
-      () => live && setPreview({ winner: null, rallies: [] }),
+      () => live && setPreview({ winner: null, sure: false, sets: [], rallies: [] }),
     );
     return () => { live = false; };
   }, [loadPreview, preview, id, done]);
@@ -127,18 +203,7 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
 
   useEffect(() => () => window.clearTimeout(wait.current), []);
 
-  useEffect(() => {
-    if (!panel) return;
-    const outside = (e: Event) => {
-      if (!box.current?.contains(e.target as Node)) setPanel(null);
-    };
-    document.addEventListener("pointerdown", outside);
-    document.addEventListener("focusin", outside);
-    return () => {
-      document.removeEventListener("pointerdown", outside);
-      document.removeEventListener("focusin", outside);
-    };
-  }, [panel]);
+  useOutside(box, !!panel, () => setPanel(null));
 
   const look = (e: PointerEvent<HTMLSpanElement>) => {
     const strip = e.currentTarget.getBoundingClientRect();
@@ -152,14 +217,11 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
   };
   const along = (t: number) => `${(100 * t) / length}%`;
 
-  const winner = line?.winner ?? (done ? preview?.winner : null);
-  const result = side && winner ? (side === winner ? "won" : "lost") : "";
   const title = named.join(" vs ") || name;
   const format = `${width}×${height} · ${Math.round(fps)} fps`;
-  const context = [practice && "Practice", line?.info.date, line?.info.season].filter(Boolean).join(" · ");
+  const context = [practice && "Practice", date(line?.info.date ?? ""), line?.info.season].filter(Boolean).join(" · ");
   const meta = [context, named.length > 0 && name, !context && format].filter(Boolean).join(" · ");
   const status = describe(entry);
-  const offerResult = done && needScore && preview && !winner;
   const closePanel = () => {
     setPanel(null);
     setError("");
@@ -207,7 +269,7 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
         aria-label={name}
         aria-describedby={`match-${id} job-${id}`}
         onClick={onOpen}
-        inert={!!panel}
+        inert={!!panel || !!pick}
         onPointerEnter={(e) => {
           if (e.pointerType !== "touch") wait.current = window.setTimeout(() => setOn(true), 150);
         }}
@@ -226,7 +288,6 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
             {duplicate && <span className="truncate text-xs font-medium text-amber-200" title={duplicate}>Possible duplicate of {duplicate}</span>}
             <span className="flex items-baseline gap-1.5 text-lg leading-tight font-semibold tracking-tight">
               <span className="truncate" title={title}>{title}</span>
-              {result && <span className={result === "won" ? "text-emerald-300" : "text-rose-300"}> {result}</span>}
             </span>
             <span className="truncate text-xs text-white/80" title={meta}>{meta}</span>
           </span>
@@ -245,23 +306,27 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
       </button>
 
       <div className="preview-tools" inert={!!panel}>
-        <span id={`job-${id}`} className="preview-status" title={status}>
-          {done && !label && <span className="preview-check"><Icon name="check" size={12} /></span>}
-          <span className={`truncate ${state === "failed" ? "text-rose-200" : ""}`}>
-            {state === "running" ? `Analysing · ${percent(entry)}%` : label || status}
-          </span>
+        {/* That it is analysed goes without saying. */}
+        <span id={`job-${id}`} className={done ? "sr-only" : "preview-status"} title={status}>
+          <span className={`truncate ${state === "failed" ? "text-rose-200" : ""}`}>{state === "running" ? `Analysing · ${percent(entry)}%` : status}</span>
         </span>
+        {result.text && (
+          <button className="preview-result" data-result={result.mark} title="Change the result" onClick={() => { setError(""); setPanel("details"); }}>
+            <strong>{result.text}</strong>
+            {result.shown && <span className="truncate">{result.shown}</span>}
+          </button>
+        )}
+        {label && <span className="preview-status" aria-hidden="true"><span className="truncate">{label}</span></span>}
         {active && <button onClick={() => onControl("pause")}>Pause</button>}
         {active && <button onClick={() => onControl("cancel")}>Cancel</button>}
         {!active && !done && <button onClick={() => onControl("resume")}>Resume</button>}
         <button
           ref={details}
-          className={offerResult ? "" : "preview-more"}
-          aria-label={offerResult ? "Set result and view match details" : "Match details"}
+          className="preview-more ml-auto"
+          aria-label="Match details"
           title="Match details"
           onClick={() => { setError(""); setPanel("details"); }}
         >
-          {offerResult && "Set result"}
           <Icon name="more" size={19} />
         </button>
       </div>
@@ -297,24 +362,23 @@ export function Preview({ entry, line, duplicate, onOpen, onControl, onResult }:
               {context && <p className="text-xs text-white/80">{context}</p>}
               {!done && <p className="text-xs wrap-anywhere">{status}</p>}
               {duplicate && <p className="text-xs wrap-anywhere text-amber-200">Possible duplicate of {duplicate}</p>}
-              {side && (
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <strong className="wrap-anywhere">{named[0]}</strong>
-                  <div className="tabs text-xs text-text" role="group" aria-label="Match result">
-                    {([["Auto", null], ["Won", side], ["Lost", 3 - side]] as const).map(([text, value]) => (
-                      <button key={text} className="tab" aria-pressed={line?.winner === value} disabled={saving} onClick={() => void save(value)}>{text}</button>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <ResultPicker team={named[0]} result={result} done={done} saving={saving} save={(value) => void save(value)} />
               {error && <p className="text-xs text-rose-200" role="alert">{error}</p>}
-              <button className="mt-auto flex cursor-pointer items-center gap-1.5 self-start py-1 text-xs text-rose-200 hover:text-rose-100" onClick={() => setPanel("remove")}>
-                <Icon name="trash" size={15} /> Remove
-              </button>
+              <div className="mt-auto flex flex-wrap items-center justify-between gap-x-4">
+                <button className="flex cursor-pointer items-center gap-1.5 py-1 text-xs text-rose-200 hover:text-rose-100" onClick={() => setPanel("remove")}>
+                  <Icon name="trash" size={15} /> Remove
+                </button>
+                {onGroup && (
+                  <button className="flex cursor-pointer items-center gap-1.5 py-1 text-xs text-white/85 hover:text-white" title="Make one match of this video and others: one timeline, one score" onClick={onGroup}>
+                    <Icon name="group" size={16} /> Group with other videos
+                  </button>
+                )}
+              </div>
             </>
           )}
         </div>
       )}
+      {pick && <PickOver name={name} pick={pick} />}
     </li>
   );
 }

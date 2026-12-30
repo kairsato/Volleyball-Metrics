@@ -8,7 +8,7 @@ use ts_rs::TS;
 use vball_analyser::external;
 use vball_analyser::keyframes::{Key, Keyframes};
 use vball_analyser::versions::{self, StepInfo, VersionInfo};
-use vball_analyser::season::team_names;
+use vball_analyser::season::{ignored, team_names};
 use vball_analyser::stats::{export_to, report_of};
 use vball_stats::report::Report;
 
@@ -29,16 +29,13 @@ pub struct ReportState {
 #[tauri::command(async)]
 pub fn report(app: Shared<App>, id: i64, have: String) -> Reply<ReportState> {
     let library = own_library(&app)?;
-    let teams = team_names(&library, id).map_err(say)?;
+    // Of the whole match, if the video is one of several.
+    let parts = library.parts(id).map_err(say)?;
+    let teams = team_names(&library, parts[0].video).map_err(say)?;
     // Ignoring a team changes the report too.
-    let ignored = library.match_info(id).map_err(say)?.ignored;
-    let version = format!(
-        "{}-{}-{}-{}-{ignored:?}",
-        library.game_version(id),
-        library.identity_version(id),
-        teams[0],
-        teams[1]
-    );
+    let ignored = ignored(&library, parts[0].video).map_err(say)?;
+    let made: Vec<_> = parts.iter().map(|p| (p, library.game_version(p.video), library.identity_version(p.video))).collect();
+    let version = format!("{made:?}-{}-{}-{ignored:?}", teams[0], teams[1]);
     let report = if version == have {
         None
     } else {
@@ -142,14 +139,31 @@ pub fn remove_version(app: Shared<App>, id: i64, version: String) -> Reply<()> {
     versions::remove(&own_library(&app)?, id, &version).map_err(say)
 }
 
-/// Writes the match's touches to the file the user chose.
+/// Writes the match's touches to the file the user chose. Times in a match of
+/// several videos are as if they were played one after another.
 #[tauri::command(async)]
 pub fn export_stats(app: Shared<App>, id: i64, file: PathBuf) -> Reply<()> {
     let library = own_library(&app)?;
-    let (record, _) = report_of(&library, id)
+    let (mut record, _) = report_of(&library, id)
         .map_err(say)?
         .ok_or("Nothing to export yet")?;
-    let video = library.get(id).map_err(say)?.video.name;
-    let teams = team_names(&library, id).map_err(say)?;
-    export_to(&record, &file, &video, [&teams[0], &teams[1]]).map_err(say)
+    let parts = library.parts(id).map_err(say)?;
+    let mut names = Vec::new();
+    let mut start = 0;
+    for part in &parts {
+        let video = library.get(part.video).map_err(say)?.video;
+        for act in &mut record.acts {
+            if record.rallies[act.rally as usize].video == part.video {
+                act.t_ms += start;
+            }
+        }
+        for rally in record.rallies.iter_mut().filter(|r| r.video == part.video) {
+            rally.from_ms += start;
+            rally.to_ms += start;
+        }
+        start += (video.duration_s * 1000.0).round() as i64;
+        names.push(video.name);
+    }
+    let teams = team_names(&library, parts[0].video).map_err(say)?;
+    export_to(&record, &file, &names.join(" + "), [&teams[0], &teams[1]]).map_err(say)
 }

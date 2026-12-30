@@ -1,32 +1,13 @@
-// What stands still: the hall the video was filmed in (its floor, walls and
-// whatever stands about, as cut from the video), the net, and the ball.
+// What stands still: the hall the video was filmed in, drawn clean from its
+// measured shape and colours, the net, and the ball.
 
 import {
-  BackSide, BoxGeometry, BufferGeometry, CanvasTexture, CylinderGeometry, DoubleSide, Float32BufferAttribute, Group,
-  Line, LineBasicMaterial, LineSegments, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D, RepeatWrapping,
-  RingGeometry, ShadowMaterial, Shape, ShapeGeometry, Sprite, SpriteMaterial, SRGBColorSpace, Texture, Vector2,
-  Vector3 as V,
+  BoxGeometry, BufferGeometry, CanvasTexture, Color, CylinderGeometry, Float32BufferAttribute, Group, InstancedMesh,
+  Line, LineBasicMaterial, LineSegments, Matrix4, Mesh, MeshBasicMaterial, MeshStandardMaterial, Object3D,
+  RingGeometry, ShadowMaterial, Shape, ShapeGeometry, Sprite, SpriteMaterial, SRGBColorSpace, Vector2, Vector3 as V,
 } from "three";
 import type { Hall } from "../bindings/Hall";
-
-/** The hall's pictures, by name, turned the way WebGL wants them. */
-export async function pictures(hall: Hall, read: (name: string) => Promise<ArrayBuffer>) {
-  const names = [hall.floor.file, ...hall.walls.map(w => w.file), ...hall.cards.map(c => c.file)];
-  const loaded = await Promise.all(names.map(async name => {
-    const blob = new Blob([await read(name)], { type: "image/png" });
-    return [name, await createImageBitmap(blob, { imageOrientation: "flipY", premultiplyAlpha: "none" })] as const;
-  }));
-  return new Map(loaded);
-}
-
-function filmed(bitmap: ImageBitmap, anisotropy: number) {
-  const map = new Texture(bitmap);
-  map.flipY = false;
-  map.colorSpace = SRGBColorSpace;
-  map.anisotropy = anisotropy;
-  map.needsUpdate = true;
-  return map;
-}
+import { cleaned, floorMaterial, roofMaterial, wallMaterial, type FloorLook } from "./surfaces";
 
 function painted(width: number, height: number, paint: (ctx: CanvasRenderingContext2D) => void) {
   const image = document.createElement("canvas");
@@ -59,127 +40,127 @@ export function corners(hall: Hall) {
   return found.sort((a, b) => Math.atan2(a[1] - cy, a[0] - cx) - Math.atan2(b[1] - cy, b[0] - cx));
 }
 
-const colour = ([r, g, b]: number[], k = 1) => `rgb(${r * k}, ${g * k}, ${b * k})`;
-
-/**
- * The hall. Its walls and roof face inwards only, so looking in from outside
- * sees through the nearest of them.
- */
-export function hallModel(hall: Hall, seen: Map<string, ImageBitmap>, anisotropy: number) {
-  const out = new Group();
-  // The pictures are shown as they were filmed, unlit.
-  const flat = (name: string) => new MeshBasicMaterial({ map: filmed(seen.get(name)!, anisotropy), toneMapped: false });
-
-  const round = corners(hall);
-  const floor = new ShapeGeometry(new Shape(round.map(([x, y]) => new Vector2(x, y))));
-  const at = floor.getAttribute("position"), uv = floor.getAttribute("uv");
-  const { x0, y0, x1, y1 } = hall.floor;
-  for (let i = 0; i < at.count; i++) uv.setXY(i, (at.getX(i) - x0) / (x1 - x0), (y1 - at.getY(i)) / (y1 - y0));
-  out.add(new Mesh(floor, flat(hall.floor.file)));
-  // Only the shadows show: the floor's picture stays as it is.
-  const shade = new Mesh(floor.clone(), new ShadowMaterial({ opacity: 0.3, depthWrite: false }));
+/** The floor, and the shadows on it. */
+function floorModel(round: [number, number][], look: FloorLook, anisotropy: number) {
+  const shape = new ShapeGeometry(new Shape(round.map(p => new Vector2(...p))));
+  const floor = new Mesh(shape, floorMaterial(look, anisotropy));
+  floor.name = "floor";
+  const shade = new Mesh(shape.clone(), new ShadowMaterial({ opacity: 0.3, depthWrite: false }));
   shade.position.z = 0.003;
   shade.receiveShadow = true;
-  out.add(shade);
+  // Left out of what the floor reflects.
+  floor.userData.laid = shade.userData.laid = true;
+  return [floor, shade];
+}
 
-  // What is over the pictured walls, for a roof that has to go higher: each
-  // picture's top row carried up into plain paint.
-  const above = new Group();
-  above.name = "above";
-  above.position.z = hall.height;
-  above.visible = false;
-  const [r, g, b] = hall.upper_colour;
-  for (const wall of hall.walls) {
-    const [from, to] = [new V(...wall.a, 0), new V(...wall.b, 0)];
-    const top = new V(0, 0, hall.height);
-    out.add(new Mesh(face(from, to, to.clone().add(top), from.clone().add(top)), flat(wall.file)));
-    const picture = seen.get(wall.file)!;
-    const paint = painted(512, 64, ctx => {
-      // The pictures are held upside down, so the last row is the top one.
-      ctx.drawImage(picture, 0, picture.height - 1, picture.width, 1, 0, 0, 512, 64);
-      const fade = ctx.createLinearGradient(0, 64, 0, 0);
-      fade.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0)`);
-      fade.addColorStop(0.5, `rgba(${r}, ${g}, ${b}, 1)`);
-      ctx.fillStyle = fade;
-      ctx.fillRect(0, 0, 512, 64);
-    });
-    const one = new V(0, 0, 1);
-    above.add(new Mesh(face(from, to, to.clone().add(one), from.clone().add(one)),
-      new MeshBasicMaterial({ map: paint, toneMapped: false })));
-  }
-  out.add(above);
-
-  // The roof was never filmed, so it is a plain one with lights.
-  const roof = painted(256, 256, ctx => {
-    ctx.fillStyle = colour(hall.upper_colour, 0.62);
-    ctx.fillRect(0, 0, 256, 256);
-    ctx.fillStyle = colour(hall.upper_colour, 0.45);
-    ctx.fillRect(0, 0, 256, 14);
-    ctx.fillRect(0, 0, 8, 256);
-    ctx.fillStyle = "#fdfbf2";
-    ctx.fillRect(84, 112, 88, 30);
+/** Where a line across the hall, at `value` on `axis`, meets its walls: the least and most on the other axis. */
+function chord(round: [number, number][], axis: 0 | 1, value: number): [number, number] | null {
+  const met: number[] = [];
+  round.forEach((a, i) => {
+    const b = round[(i + 1) % round.length];
+    if ((a[axis] <= value) === (b[axis] <= value)) return;
+    met.push(a[1 - axis] + (value - a[axis]) / (b[axis] - a[axis]) * (b[1 - axis] - a[1 - axis]));
   });
-  roof.wrapS = roof.wrapT = RepeatWrapping;
-  roof.repeat.set(1 / 4.5, 1 / 4.5);
-  const lid = new Mesh(floor.clone(), new MeshBasicMaterial({ map: roof, side: BackSide, toneMapped: false }));
-  lid.geometry.setAttribute("uv", new Float32BufferAttribute(
-    Array.from({ length: at.count }, (_, i) => [at.getX(i), at.getY(i)]).flat(), 2));
-  lid.position.z = hall.height;
-  lid.name = "roof";
-  out.add(lid);
+  return met.length < 2 ? null : [Math.min(...met), Math.max(...met)];
+}
 
-  for (const card of hall.cards) {
-    const [fx, fy] = card.facing;
-    const across = new V(-fy, fx, 0).multiplyScalar(card.width / 2);
-    const middle = new V(...card.at, 0), top = new V(0, 0, card.top);
-    const [a, b] = [middle.clone().sub(across), middle.clone().add(across)];
-    const material = flat(card.file);
-    material.alphaTest = 0.5;
-    material.side = DoubleSide;
-    const standing = new Mesh(face(a, b, b.clone().add(top), a.clone().add(top)), material);
-    standing.castShadow = true;
-    out.add(standing);
+/**
+ * The roof was hardly ever filmed, so it is a plain one: sheeting in a shade of
+ * the walls, beams across the hall's shorter way, and lamps between them. Its
+ * underside is at 0.
+ */
+function roofModel(round: [number, number][], upper: Color) {
+  const roof = new Group();
+  roof.name = "roof";
+  const grey = (upper.r + upper.g + upper.b) / 3;
+  const colour = upper.clone().lerp(new Color(grey, grey, grey), 0.5);
+  const extent = ([0, 1] as const).map(k => [Math.min(...round.map(p => p[k])), Math.max(...round.map(p => p[k]))]);
+  const wide = extent.map(([a, b]) => b - a);
+  const axis = wide[0] > wide[1] ? 0 : 1;
+  roof.add(new Mesh(new ShapeGeometry(new Shape(round.map(p => new Vector2(...p)))),
+    roofMaterial(colour.clone().multiplyScalar(0.72), axis ? "y" : "x")));
+
+  const bays = Math.max(2, Math.round(wide[axis] / 5)), bay = wide[axis] / bays;
+  const side = new MeshBasicMaterial({ color: colour.clone().multiplyScalar(0.55), toneMapped: false });
+  const foot = new MeshBasicMaterial({ color: colour.clone().multiplyScalar(0.95), toneMapped: false });
+  const lamps: [number, number][] = [];
+  for (let i = 0; i < bays; i++) {
+    const beam = i && chord(round, axis, extent[axis][0] + i * bay);
+    if (beam) {
+      const mesh = new Mesh(new BoxGeometry(0.22, beam[1] - beam[0], 0.5), [side, side, side, side, side, foot]);
+      const middle: [number, number] = [extent[axis][0] + i * bay, (beam[0] + beam[1]) / 2];
+      if (axis) mesh.rotation.z = Math.PI / 2;
+      mesh.position.set(middle[axis], middle[1 - axis], -0.25);
+      roof.add(mesh);
+    }
+    const at = extent[axis][0] + (i + 0.5) * bay, row = chord(round, axis, at);
+    if (!row) continue;
+    const count = Math.max(2, Math.round((row[1] - row[0]) / 4.5));
+    for (let j = 0; j < count; j++) {
+      const p = [at, row[0] + (row[1] - row[0]) * (j + 0.5) / count];
+      lamps.push([p[axis], p[1 - axis]]);
+    }
   }
+  const each = (long: number, short: number, tall: number, z: number, of: MeshBasicMaterial) => {
+    const mesh = new InstancedMesh(new BoxGeometry(axis ? long : short, axis ? short : long, tall), of, lamps.length);
+    lamps.forEach(([x, y], i) => mesh.setMatrixAt(i, new Matrix4().makeTranslation(x, y, z)));
+    roof.add(mesh);
+  };
+  each(1.5, 0.5, 0.1, -0.3, side);
+  // Brighter than white, for the floor to catch.
+  each(1.4, 0.4, 0.04, -0.35, new MeshBasicMaterial({ color: new Color(2.8, 2.75, 2.6), toneMapped: false }));
+  return roof;
+}
+
+/**
+ * The hall: its floor with only a volleyball court on it, its walls and a roof,
+ * with nothing standing about. The walls face inwards only, so looking in from
+ * outside sees through the nearest of them.
+ */
+export function hallModel(hall: Hall, anisotropy: number) {
+  const out = new Group();
+  const round = corners(hall);
+  out.add(...floorModel(round, { colour: hall.floor_colour, boards: hall.boards, light: hall.upper_colour, walls: hall.walls }, anisotropy));
+  const walls = new Group();
+  walls.name = "walls";
+  for (const wall of hall.walls) {
+    const [from, to] = [new V(...wall.a, 0), new V(...wall.b, 0)], top = new V(0, 0, hall.height);
+    walls.add(new Mesh(face(from, to, to.clone().add(top), from.clone().add(top)),
+      wallMaterial({ length: from.distanceTo(to), bands: wall.bands })));
+  }
+  const roof = roofModel(round, cleaned(hall.upper_colour));
+  roof.position.z = hall.height;
+  out.add(walls, roof);
   return out;
 }
 
 /**
- * Puts the hall's roof at `top`, or at the pictured walls' own `height` if
- * that is higher. Their height is taken, not measured: a ball seen to go
- * higher shows the real roof was.
+ * Puts the hall's roof at `top`, or at the walls' own `height` if that is
+ * higher. Their height is taken, not measured: a ball seen to go higher shows
+ * the real roof was.
  */
 export function raiseRoof(model: Object3D, height: number, top: number) {
-  const above = model.getObjectByName("above"), roof = model.getObjectByName("roof");
-  if (!above || !roof) return;
-  const more = Math.max(0, top - height);
-  above.visible = more > 0;
-  above.scale.z = more || 1;
-  roof.position.z = height + more;
+  const walls = model.getObjectByName("walls"), roof = model.getObjectByName("roof");
+  if (!walls || !roof) return;
+  const at = Math.max(height, top);
+  roof.position.z = at;
+  walls.scale.z = at / height;
+  for (const wall of walls.children as Mesh<BufferGeometry, ReturnType<typeof wallMaterial>>[]) {
+    wall.material.uniforms.roof.value = at;
+  }
+}
+
+/** Takes the roof off for a camera above it. */
+export function openRoof(model: Object3D, eye: number) {
+  const roof = model.getObjectByName("roof");
+  if (roof) roof.visible = eye < roof.position.z;
 }
 
 /** A court on its own, shown until the hall has been made from the video. */
-export function plainCourt() {
-  const map = painted(1500, 2400, ctx => {
-    ctx.fillStyle = "#2f6f86";
-    ctx.fillRect(0, 0, 1500, 2400);
-    ctx.translate(300, 300);
-    ctx.fillStyle = "#c98f55";
-    ctx.fillRect(0, 0, 900, 1800);
-    ctx.strokeStyle = ctx.fillStyle = "#f4f1ea";
-    ctx.lineWidth = 5;
-    ctx.strokeRect(2.5, 2.5, 895, 1795);
-    for (const y of [600, 900, 1200]) ctx.fillRect(0, y - 2.5, 900, 5);
-  });
+export function plainCourt(anisotropy: number) {
   const out = new Group();
-  const floor = new Mesh(new ShapeGeometry(new Shape([[-3, -3], [12, -3], [12, 21], [-3, 21]].map(p => new Vector2(...p)))),
-    new MeshBasicMaterial({ toneMapped: false }));
-  const uv = floor.geometry.getAttribute("uv");
-  for (let i = 0; i < uv.count; i++) uv.setXY(i, (uv.getX(i) + 3) / 15, (uv.getY(i) + 3) / 24);
-  floor.material.map = map;
-  const shade = new Mesh(floor.geometry.clone(), new ShadowMaterial({ opacity: 0.3, depthWrite: false }));
-  shade.position.z = 0.003;
-  shade.receiveShadow = true;
-  out.add(floor, shade);
+  out.add(...floorModel([[-3, -3], [12, -3], [12, 21], [-3, 21]],
+    { colour: [196, 158, 108], boards: "across", light: [235, 235, 232], walls: [] }, anisotropy));
   return out;
 }
 

@@ -22,7 +22,7 @@ use vball_geometry::entry::{CourtEntry, fit};
 use vball_store::Library;
 
 use crate::events::{Material, material, material_named, put_together, saved_tracked};
-use crate::identify::{Summary, camera, summary, unnamed};
+use crate::identify::{Summary, camera, summary, unfinished, unnamed};
 
 pub const FORMAT: &str = "vball-external-2";
 /// Files in the first version are still read; what they have extra is ignored.
@@ -194,6 +194,10 @@ pub struct RallyRow {
     /// from the actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<Why>,
+    /// How sure it is that this was a rally at all, where that is known apart from
+    /// `confidence`. Only held while in memory: a file leaves it out.
+    #[serde(skip)]
+    pub sure: Option<f32>,
 }
 
 /// What was done to the ball. `reception` and `pass` are read as a receive, and
@@ -250,6 +254,22 @@ pub struct ActionRow {
     pub confidence: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<Source>,
+    /// That this attack was a free ball, which the format has no word for. Only
+    /// held while in memory: a file leaves it out.
+    #[serde(skip)]
+    pub free: bool,
+}
+
+impl ActionRow {
+    pub fn set(&mut self, action: Action) {
+        self.action = action.into();
+        self.free = action == Action::FreeBall;
+    }
+
+    /// What was done, as the rest of the app has it.
+    pub fn done(&self) -> Action {
+        if self.free { Action::FreeBall } else { self.action.into() }
+    }
 }
 
 pub(crate) fn mirrored(id: &str) -> String {
@@ -386,6 +406,7 @@ fn told(game: &Game) -> (Vec<RallyRow>, Vec<ActionRow>) {
             confidence: Some(r.won_sure),
             source: Some(if r.checked { Source::Manual } else { Source::Model }),
             why: r.why_said.then_some(r.why),
+            sure: Some(r.sure),
         });
         for t in &r.touches {
             actions.push(ActionRow {
@@ -395,6 +416,7 @@ fn told(game: &Game) -> (Vec<RallyRow>, Vec<ActionRow>) {
                 confidence: Some(t.sure),
                 // A touch the user corrected is certain; one that was found is not.
                 source: Some(if t.sure >= 1.0 { Source::Manual } else { Source::Model }),
+                free: t.action == Action::FreeBall,
             });
         }
     }
@@ -429,7 +451,7 @@ fn people_rows(who: Option<Summary>, actions: &[ActionRow]) -> Vec<PersonRow> {
 /// corrections in it, and who was where in the picture; only nothing can be
 /// placed on the court. `None` if there is neither.
 pub fn ours(library: &Library, id: i64) -> Result<Option<External>> {
-    if camera(library, id)?.is_some() && !library.segments(id)?.is_empty() {
+    if camera(library, id)?.is_some() && !library.segments(id)?.is_empty() && !unfinished(library, id)? {
         return export(library, id).map(Some);
     }
     let Some(game) = saved_tracked(library, id)? else {
@@ -1208,6 +1230,7 @@ mod tests {
                 confidence: Some(1.0),
                 source: Some(Source::Model),
                 why: Some(Why::Ace),
+                sure: None,
             }],
             actions: vec![ActionRow {
                 t_ms: 0,
@@ -1215,6 +1238,7 @@ mod tests {
                 player: Some(1),
                 confidence: Some(1.0),
                 source: Some(Source::Model),
+                free: false,
             }],
         };
         fn keys(v: &Value, out: &mut Vec<String>) {

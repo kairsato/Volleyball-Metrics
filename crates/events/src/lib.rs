@@ -3,6 +3,8 @@
 pub mod ball;
 pub mod flight;
 pub mod game;
+pub mod period;
 pub mod rally;
 pub mod touch;
+pub mod whistle;
 pub mod why;

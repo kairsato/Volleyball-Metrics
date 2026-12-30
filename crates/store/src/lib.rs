@@ -4,13 +4,17 @@
 mod arrow;
 mod external;
 mod game;
+mod group;
 mod people;
+mod playlist;
 pub mod season;
 mod technique;
 mod reconstruction;
 
+pub use group::{InGroup, Part};
 pub use people::Note;
-pub use season::{Mark, MatchInfo, RosterEntry, Team};
+pub use playlist::{Playlist, PlaylistItem, Shot};
+pub use season::{MatchInfo, RosterEntry, Team};
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -110,6 +114,8 @@ pub struct Job {
 pub struct Entry {
     pub video: Video,
     pub job: Job,
+    /// The match it is part of, with other videos.
+    pub group: Option<InGroup>,
 }
 
 #[derive(Serialize, TS, Clone, Copy, Debug, PartialEq)]
@@ -154,8 +160,9 @@ CREATE TABLE IF NOT EXISTS edits(
 ";
 
 const ENTRY: &str = "SELECT v.id, v.path, v.name, v.added_ms, v.width, v.height, v.fps,
-    v.duration_s, v.start_s, j.state, j.message, j.done_ms, j.busy_ms, j.rate
-    FROM videos v JOIN jobs j ON j.video_id = v.id";
+    v.duration_s, v.start_s, j.state, j.message, j.done_ms, j.busy_ms, j.rate,
+    p.group_id, p.place, p.carries_on, p.turned, p.said
+    FROM videos v JOIN jobs j ON j.video_id = v.id LEFT JOIN group_parts p ON p.video_id = v.id";
 
 fn entry(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
     Ok(Entry {
@@ -177,6 +184,10 @@ fn entry(r: &rusqlite::Row) -> rusqlite::Result<Entry> {
             busy_ms: r.get(12)?,
             rate: r.get(13)?,
         },
+        group: match r.get(14)? {
+            Some(id) => Some(InGroup { id, place: r.get(15)?, carries_on: r.get(16)?, turned: r.get(17)?, said: r.get(18)? }),
+            None => None,
+        },
     })
 }
 
@@ -194,6 +205,8 @@ impl Library {
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
         db.execute_batch(season::SCHEMA)?;
+        db.execute_batch(group::SCHEMA)?;
+        playlist::prepare(&db)?;
         // Libraries made before people could be moved between teams.
         let moved: i64 = db.query_row("SELECT COUNT(*) FROM pragma_table_info('notes') WHERE name = 'team'", [], |r| r.get(0))?;
         if moved == 0
@@ -321,8 +334,22 @@ impl Library {
             if identity.exists() {
                 std::fs::remove_dir_all(identity)?;
             }
+            // These are kept by where each box is in the tracks.
+            self.forget_faces(id)?;
             self.forget_game(id)?;
         }
+        Ok(())
+    }
+
+    /// Queues a video to be analysed again from its start. What was found before
+    /// stays until the analyser is ready to replace it (`use_pipeline`), so
+    /// nothing is lost if the analyser can't run.
+    pub fn start_over(&self, id: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE jobs SET state = 'queued', wanted = NULL, message = NULL, pipeline = '',
+             done_ms = 0, busy_ms = 0, rate = NULL WHERE video_id = ?1",
+            [id],
+        )?;
         Ok(())
     }
 
@@ -388,17 +415,22 @@ impl Library {
 
     /// Forgets a video and deletes what was made from it. The video itself stays.
     pub fn remove(&mut self, id: i64) -> Result<()> {
-        self.db.execute("DELETE FROM videos WHERE id = ?1", [id])?;
+        self.drop_video(id)?;
         let tracks = self.dir.join("tracks").join(id.to_string());
         for folder in [tracks, self.identity_dir(id), self.technique_dir(id), self.reconstruction_dir(id)] {
             if folder.exists() {
                 std::fs::remove_dir_all(folder)?;
             }
         }
+        let sound = self.sound_file(id);
+        if sound.exists() {
+            std::fs::remove_file(sound)?;
+        }
         let looks = self.looks_file(id);
         if looks.exists() {
             std::fs::remove_file(looks)?;
         }
+        self.forget_faces(id)?;
         self.forget_game(id)?;
         self.forget_external(id)?;
         let proxy = self.proxy_path(id);
@@ -406,6 +438,35 @@ impl Library {
             std::fs::remove_file(proxy)?;
         }
         Ok(())
+    }
+}
+
+/// Writes a file and waits until it is on the disk. Moved into place without
+/// that, a file is left the right length and all zeros if the computer goes down
+/// in the next half minute.
+pub(crate) fn write_through(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)?;
+    Ok(file.sync_all()?)
+}
+
+/// Whether a saved text is one of those: nothing but zeros.
+pub(crate) fn blank(text: &str) -> bool {
+    text.starts_with('\0')
+}
+
+impl Library {
+    /// Whether what was worked out from the tracks was lost as the computer went
+    /// down. It can be worked out again.
+    pub fn lost(&self, id: i64) -> Result<bool> {
+        let gone = |file: PathBuf| match std::fs::read(file) {
+            Ok(bytes) => Ok(bytes.first() == Some(&0)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(anyhow::Error::from(e)),
+        };
+        Ok(gone(self.dir.join("games").join(format!("{id}.json")))?
+            || gone(self.dir.join("identity").join(id.to_string()).join("people.json"))?)
     }
 }
 
@@ -454,6 +515,42 @@ mod tests {
     }
 
     #[test]
+    fn a_match_lost_in_a_crash_counts_as_not_worked_out() {
+        let dir = std::env::temp_dir().join(format!("vball-store-lost-{}", std::process::id()));
+        let lib = Library::open(&dir).unwrap();
+        lib.save_game(7, "{}").unwrap();
+        lib.save_identity(7, &[], "{}").unwrap();
+        assert!(!lib.lost(7).unwrap() && !lib.lost(8).unwrap());
+        std::fs::write(dir.join("games").join("7.json"), [0u8; 90]).unwrap();
+        assert!(lib.lost(7).unwrap() && lib.game(7).unwrap().is_none());
+        drop(lib);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn the_sound_is_kept_until_the_video_goes() {
+        let dir = scratch("sound");
+        let mut lib = Library::open(&dir).unwrap();
+        let id = lib.add(Path::new("a.mp4"), &video()).unwrap();
+        assert!(lib.sound(id).unwrap().is_none() && !lib.sound_is_newer(id));
+        let at = |file: PathBuf, seconds: u64| {
+            let when = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+            std::fs::File::options().write(true).open(file).unwrap().set_modified(when).unwrap();
+        };
+        lib.save_game(id, "{}").unwrap();
+        lib.save_sound(id, b"tones").unwrap();
+        at(dir.join("games").join(format!("{id}.json")), 60);
+        assert_eq!(lib.sound(id).unwrap().as_deref(), Some(&b"tones"[..]));
+        assert!(lib.sound_is_newer(id));
+        at(lib.sound_file(id), 120);
+        assert!(!lib.sound_is_newer(id));
+        lib.remove(id).unwrap();
+        assert!(lib.sound(id).unwrap().is_none());
+        drop(lib);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_library_keeps_what_was_saved() {
         let dir = scratch("keeps");
         let mut lib = Library::open(&dir).unwrap();
@@ -470,6 +567,44 @@ mod tests {
         assert_eq!((s[0].first_ms, s[0].last_ms, s[0].frames), (0, 33, 3));
         assert_eq!(lib.read_segment(id, 0).unwrap(), tracks());
         assert_eq!(lib.get(id).unwrap().job.done_ms, 33);
+        drop(lib);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn starting_over_replaces_what_was_found_and_keeps_what_the_user_said() {
+        let dir = scratch("over");
+        let mut lib = Library::open(&dir).unwrap();
+        let id = lib.add(Path::new("c.mp4"), &video()).unwrap();
+        lib.use_pipeline(id, "one").unwrap();
+        lib.save_segment(id, 0, &tracks(), 5, 2.0).unwrap();
+        lib.save_identity(id, &[(0, vec![(3, 50)])], "[]").unwrap();
+        lib.save_game(id, "{}").unwrap();
+        lib.save_faces(id, b"numbers").unwrap();
+        lib.set_court(id, "{}").unwrap();
+        lib.save_note(id, &[], Some("Sam"), None, None, "[]").unwrap();
+        lib.add_edit(id, "{}").unwrap();
+        lib.save_external_file(id, "import-1.json", "{}").unwrap();
+        lib.set_state(id, State::Done, None).unwrap();
+        lib.request(id, Some(Request::Cancel)).unwrap();
+
+        lib.start_over(id).unwrap();
+        let job = lib.get(id).unwrap().job;
+        assert_eq!((job.state, job.done_ms, job.busy_ms), (State::Queued, 0, 0));
+        assert_eq!(lib.requested(id).unwrap(), None);
+        // Still there until the analyser has loaded the same models as before.
+        assert_eq!(lib.segments(id).unwrap().len(), 1);
+        assert!(lib.game(id).unwrap().is_some());
+        lib.use_pipeline(id, "one").unwrap();
+        assert!(lib.segments(id).unwrap().is_empty());
+        assert!(lib.identity(id).unwrap().is_none());
+        assert!(lib.game(id).unwrap().is_none());
+        assert!(lib.faces(id).unwrap().is_none());
+
+        assert!(lib.court(id).unwrap().is_some());
+        assert_eq!(lib.notes(id).unwrap().len(), 1);
+        assert_eq!(lib.edits(id).unwrap().len(), 1);
+        assert!(lib.external_file(id, "import-1.json").unwrap().is_some());
         drop(lib);
         std::fs::remove_dir_all(dir).unwrap();
     }

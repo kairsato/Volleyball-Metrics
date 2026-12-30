@@ -313,8 +313,17 @@ fn best(times: &[i64], flights: &[Flight]) -> Vec<usize> {
     chosen
 }
 
+/// One ball followed through the air, whichever ball it is: its sightings, as time
+/// in ms, place in the picture and how many models saw it.
+pub type Followed = Vec<(i64, f32, f32, u8)>;
+
 /// The match ball, in time order. `pictures` must be in time order.
 pub fn match_ball(pictures: &[Picture], view: View) -> Vec<Point> {
+    balls(pictures, view).0
+}
+
+/// The match ball, and every ball that was followed, the match ball among them.
+pub fn balls(pictures: &[Picture], view: View) -> (Vec<Point>, Vec<Followed>) {
     let times: Vec<i64> = pictures.iter().map(|p| p.t_ms).collect();
     let mut seen: Vec<Vec<Candidate>> = pictures.iter().map(|p| candidates(p, view)).collect();
     without_fixtures(&times, &mut seen);
@@ -349,7 +358,16 @@ pub fn match_ball(pictures: &[Picture], view: View) -> Vec<Point> {
     // Flights may overlap by a picture; keep the first of any repeated time.
     out.sort_by_key(|p| (p.t_ms, p.flight));
     out.dedup_by_key(|p| p.t_ms);
-    out
+    let followed = flights
+        .iter()
+        .filter(|f| f.worth(&times) > 0.0)
+        .map(|f| {
+            f.at.iter()
+                .map(|&(i, c)| (times[i], c.x / WIDE, c.y / (WIDE * view.aspect), c.votes))
+                .collect()
+        })
+        .collect();
+    (out, followed)
 }
 
 #[cfg(test)]

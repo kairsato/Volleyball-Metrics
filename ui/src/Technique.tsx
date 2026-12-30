@@ -1,6 +1,6 @@
 /** Technique: what the body did on each touch, read from the video as a pose,
  *  with what to change, and each touch to go through picture by picture. */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "./api";
 import type { Action } from "./bindings/Action";
 import type { Check } from "./bindings/Check";
@@ -13,6 +13,24 @@ import type { PoseClip } from "./bindings/PoseClip";
 import type { Play } from "./charts";
 import { clock } from "./format";
 import { many, skillOf } from "./skills";
+import { type PlayRef, playsOf } from "./plays";
+import { useIgnored, useTeamName } from "./teams";
+import type { Tab } from "./setter/scene";
+import { said } from "./units";
+
+const Insights = lazy(() => import("./Insights"));
+
+/** The part of a play each skill is. */
+const PART: Partial<Record<Action, Tab>> = { reception: "receive", dig: "receive", set: "set", attack: "attack" };
+
+/** Where a play is opened in Predictive insights: on one part of it, at a touch if one is given. */
+export type At = { tab: Tab; video?: number; t_ms?: number };
+
+/** The play with this touch in it, or the first. */
+export const startOf = (plays: PlayRef[], { tab, video, t_ms }: At) => {
+  const at = (p: PlayRef) => (tab === "receive" ? p.receive_ms : tab === "attack" ? p.attack_ms : p.t_ms);
+  return Math.max(0, t_ms == null ? -1 : plays.findIndex((p) => p.video === video && at(p) === t_ms));
+};
 
 /** The skills with technique to judge, in the order shown. */
 const JUDGED: Action[] = ["reception", "set", "attack", "dig"];
@@ -27,23 +45,24 @@ const nameOf = (action: Action) => skillOf(action)?.name ?? action;
 const idOf = (t: Tried) => `${t.video}-${t.touch.t_ms}-${t.touch.person}-${t.touch.action}`;
 const checkOf = (t: Tried, key: string) => t.analysis?.checks.find((c) => c.key === key);
 
-/** The touches of these videos, by one player if a key is given, loaded again
+/** The touches of these videos, by one player if their keys are given, loaded again
  *  as more of them are read. */
-function useTechnique(videos: number[], playerKey: number | null) {
+function useTechnique(videos: number[], playerKeys: number[] | null) {
   const [state, setState] = useState<TechniqueState | null>(null);
   const [reading, setReading] = useState<Reading | null>(null);
   const [error, setError] = useState<string | null>(null);
   const list = videos.join(",");
+  const keys = playerKeys?.join(",") ?? null;
   const load = useCallback(
     () =>
-      api.technique(list ? list.split(",").map(Number) : [], playerKey).then(
+      api.technique(list ? list.split(",").map(Number) : [], keys == null ? null : keys.split(",").map(Number)).then(
         (s) => {
           setState(s);
           setError(null);
         },
         (e) => setError(String(e)),
       ),
-    [list, playerKey],
+    [list, keys],
   );
   useEffect(() => void load(), [load]);
 
@@ -77,16 +96,39 @@ function useTechnique(videos: number[], playerKey: number | null) {
 
 type Opened = { list: Tried[]; start: number; focus?: string };
 
-export function TechniqueView({ videos, playerKey, play }: { videos: number[]; playerKey: number | null; play?: Play }) {
-  const { state, reading, error, retry } = useTechnique(videos, playerKey);
+export function TechniqueView({ videos, playerKeys, play }: { videos: number[]; playerKeys: number[] | null; play?: Play }) {
+  const { state, reading, error, retry } = useTechnique(videos, playerKeys);
+  const teamName = useTeamName();
+  const { only } = useIgnored();
   const [opened, setOpened] = useState<Opened | null>(null);
   const [who, setWho] = useState("");
   const [seenBy, setSeenBy] = useState<{ video: number | null }>({ video: null });
+  const [studying, setStudying] = useState<{ plays: PlayRef[]; start: number; tab: Tab; player: string | null } | null>(null);
+  const [opening, setOpening] = useState("");
 
   const all = state?.touches ?? [];
   const names = useMemo(() => [...new Set(all.map((t) => t.name))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true })), [all]);
   const touches = all.filter((t) => (!who || t.name === who) && (seenBy.video == null || t.video === seenBy.video));
   const videoName = (id: number) => state?.videos.find((v) => v.id === id)?.name ?? `video ${id}`;
+
+  // Predictive insights: every play with a set in the matches shown, opened
+  // on one skill's part of it, at a touch if one is given.
+  const insight = async (tab: Tab, t?: Tried) => {
+    setOpening("");
+    try {
+      const plays = await playsOf((state?.videos ?? []).filter((v) => seenBy.video == null || v.id === seenBy.video));
+      if (!plays.length) return setOpening("No play with a set in it was found.");
+      const player = who || (playerKeys != null ? names[0] ?? null : null);
+      setOpened(null);
+      setStudying({ plays, start: startOf(plays, { tab, video: t?.video, t_ms: t?.touch.t_ms }), tab, player });
+    } catch (e) {
+      setOpening(String(e));
+    }
+  };
+  const study = (t: Tried) => {
+    const tab = PART[t.touch.action];
+    if (tab) void insight(tab, t);
+  };
 
   if (error) return <p className="card text-bad" role="alert">{error}</p>;
   if (!state) return <p className="card text-dim" role="status">Loading technique…</p>;
@@ -95,20 +137,20 @@ export function TechniqueView({ videos, playerKey, play }: { videos: number[]; p
   return (
     <div className="flex flex-col gap-4">
       <Progress state={state} reading={reading} retry={retry} />
-      {(playerKey == null && names.length > 1) || state.videos.length > 1 ? (
+      {(playerKeys == null && names.length > 1) || state.videos.length > 1 ? (
         <div className="flex flex-wrap items-center gap-2">
-          {playerKey == null && (
+          {playerKeys == null && (
             <label className="flex items-center gap-1">
               <span className="text-dim">Player</span>
               <select value={who} onChange={(e) => setWho(e.target.value)}>
-                <option value="">Everyone</option>
+                <option value="">{only ? teamName(only) : "Everyone"}</option>
                 {names.map((n) => <option key={n}>{n}</option>)}
               </select>
             </label>
           )}
           {state.videos.length > 1 && (
             <label className="flex items-center gap-1">
-              <span className="text-dim">Match</span>
+              <span className="text-dim">Video</span>
               <select value={seenBy.video ?? ""} onChange={(e) => setSeenBy({ video: e.target.value ? Number(e.target.value) : null })}>
                 <option value="">All {state.videos.length}</option>
                 {state.videos.map((v) => <option key={v.id} value={v.id}>{v.name}</option>)}
@@ -128,13 +170,53 @@ export function TechniqueView({ videos, playerKey, play }: { videos: number[]; p
         <>
           <WorkOn touches={touches} open={setOpened} />
           {JUDGED.map((action) => (
-            <Skill key={action} action={action} touches={touches.filter((t) => t.touch.action === action)} open={setOpened} />
+            <Skill
+              key={action}
+              action={action}
+              touches={touches.filter((t) => t.touch.action === action)}
+              open={setOpened}
+              study={PART[action] ? () => void insight(PART[action]!) : undefined}
+            />
           ))}
         </>
       )}
       {touches.length > 0 && <AllTouches touches={touches} videoName={videoName} open={setOpened} />}
       <HowJudged />
-      {opened && <Viewer {...opened} pool={all} videoName={videoName} play={play} onClose={() => setOpened(null)} />}
+      {opened && <Viewer {...opened} pool={all} videoName={videoName} play={play} study={study} onClose={() => setOpened(null)} />}
+      {opening && <p className="card text-sm text-dim" role="status">{opening}</p>}
+      {studying != null && (
+        <Suspense fallback={<p className="no-print screen z-40 flex items-center justify-center bg-bg text-dim" role="status">Opening Predictive insights…</p>}>
+          <Insights plays={studying.plays} start={studying.start} tab={studying.tab} player={studying.player} onClose={() => setStudying(null)} />
+        </Suspense>
+      )}
+    </div>
+  );
+}
+
+/** The most important of it, for a page about more than technique: the faults
+ *  that came up most, each touch of which opens in the viewer. */
+export function TechniqueHighlights({ videos, play, study }: { videos: number[]; play: Play; study: (at: At) => void }) {
+  const { state, reading, error, retry } = useTechnique(videos, null);
+  const [opened, setOpened] = useState<Opened | null>(null);
+  if (error) return <p className="card text-bad" role="alert">{error}</p>;
+  if (!state) return null;
+  return (
+    <div className="flex flex-col gap-3">
+      <Progress state={state} reading={reading} retry={retry} />
+      {state.touches.some((t) => t.analysis?.checks.length) && <WorkOn touches={state.touches} open={setOpened} title="Technique to work on" />}
+      {opened && (
+        <Viewer
+          {...opened}
+          pool={state.touches}
+          videoName={(id) => state.videos.find((v) => v.id === id)?.name ?? `video ${id}`}
+          play={play}
+          study={(t) => {
+            const tab = PART[t.touch.action];
+            if (tab) study({ tab, video: t.video, t_ms: t.touch.t_ms });
+          }}
+          onClose={() => setOpened(null)}
+        />
+      )}
     </div>
   );
 }
@@ -189,19 +271,19 @@ function tally(touches: Tried[]) {
 }
 
 /** The faults that came up most, with what to do about them. */
-function WorkOn({ touches, open }: { touches: Tried[]; open: (o: Opened) => void }) {
+function WorkOn({ touches, open, title = "What to work on" }: { touches: Tried[]; open: (o: Opened) => void; title?: string }) {
   const worst = tally(touches)
     .map((r) => ({ ...r, judged: r.good.length + r.fix.length }))
     .filter((r) => r.fix.length >= 2 && r.judged >= 4 && r.fix.length / r.judged >= 0.2)
     .sort((a, b) => b.fix.length / b.judged - a.fix.length / a.judged || b.fix.length - a.fix.length)
     .slice(0, 3);
   return (
-    <section className="card flex flex-col gap-3" aria-label="What to work on">
-      <h3 className="heading">What to work on</h3>
+    <section className="card flex flex-col gap-3" aria-label={title}>
+      <h3 className="heading">{title}</h3>
       {!worst.length ? (
         <p className="text-dim">No fault came up often enough to single out: that takes at least two, in one in five of four or more judged.</p>
       ) : (
-        <ol className="flex flex-col gap-3">
+        <ol className="grid gap-4 grid-cols-[repeat(auto-fit,minmax(min(100%,20rem),1fr))]">
           {worst.map((r) => (
             <li key={`${r.action} ${r.key}`} className="flex flex-col gap-1 border-l-2 pl-3" style={{ borderColor: "var(--critical)" }}>
               <p className="flex flex-wrap items-baseline gap-2">
@@ -209,8 +291,8 @@ function WorkOn({ touches, open }: { touches: Tried[]; open: (o: Opened) => void
                 <span className="font-semibold">{r.title}</span>
                 <span className="text-dim">to fix on {r.fix.length} of {r.judged} judged</span>
               </p>
-              <p>{r.check.advice}</p>
-              <p className="text-sm text-dim">Drill: {r.check.drill}</p>
+              <p>{said(r.check.advice)}</p>
+              <p className="text-sm text-dim">Drill: {said(r.check.drill)}</p>
               <p>
                 <button className="button" onClick={() => open({ list: r.fix, start: 0, focus: r.key })}>
                   Go through {r.fix.length === 1 ? "it" : `these ${r.fix.length}`}
@@ -224,7 +306,7 @@ function WorkOn({ touches, open }: { touches: Tried[]; open: (o: Opened) => void
   );
 }
 
-function Skill({ action, touches, open }: { action: Action; touches: Tried[]; open: (o: Opened) => void }) {
+function Skill({ action, touches, open, study }: { action: Action; touches: Tried[]; open: (o: Opened) => void; study?: () => void }) {
   const rows = tally(touches);
   if (!rows.length) return null;
   const not = touches.filter((t) => t.analysis && !t.analysis.checks.length);
@@ -236,6 +318,11 @@ function Skill({ action, touches, open }: { action: Action; touches: Tried[]; op
           {many(touches.length, "touch", "touches")}
           {not.length > 0 && `, ${not.length} of a kind not judged`}
         </span>
+        {study && (
+          <button className="button ml-3 align-middle text-sm font-normal" onClick={study} title="Each play in 3D and on the video, from the serve to the attack, against a better one">
+            Predictive insights
+          </button>
+        )}
       </h3>
       <table className="data mt-1">
         <thead>
@@ -253,7 +340,7 @@ function Skill({ action, touches, open }: { action: Action; touches: Tried[]; op
         <tbody>
           {rows.map((r) => (
             <tr key={r.key}>
-              <th scope="row" className="text-left font-medium" title={r.check.target}>{r.title}</th>
+              <th scope="row" className="text-left font-medium" title={said(r.check.target)}>{r.title}</th>
               <td>{r.good.length}</td>
               <td>{r.fix.length}</td>
               <td className="text-dim">{r.unseen}</td>
@@ -657,10 +744,11 @@ function examples(touch: Tried, pool: Tried[], focus: string | null) {
     .slice(0, 30);
 }
 
-function Viewer({ list, start, focus, pool, videoName, play, onClose }: Opened & {
+function Viewer({ list, start, focus, pool, videoName, play, study, onClose }: Opened & {
   pool: Tried[];
   videoName: (id: number) => string;
   play?: Play;
+  study?: (touch: Tried) => void;
   onClose: () => void;
 }) {
   const [index, setIndex] = useState(start);
@@ -746,6 +834,11 @@ function Viewer({ list, start, focus, pool, videoName, play, onClose }: Opened &
         <button className="button" aria-pressed={comparing} disabled={!comparing && !candidates.length} onClick={() => setComparing(!comparing)}>
           Compare with a good one
         </button>
+        {study && PART[touch.touch.action] && (
+          <button className="button" onClick={() => study(touch)} title="This play in 3D and on the video, against a better one">
+            Predictive insights
+          </button>
+        )}
         {play && (
           <button
             className="button"
@@ -861,15 +954,15 @@ function Viewer({ list, start, focus, pool, videoName, play, onClose }: Opened &
                     Show
                   </button>
                 </div>
-                <p>{c.found}</p>
+                <p>{said(c.found)}</p>
                 {c.verdict === "fix" && (
                   <>
-                    <p className="mt-1">{c.advice}</p>
-                    <p className="text-dim">Drill: {c.drill}</p>
+                    <p className="mt-1">{said(c.advice)}</p>
+                    <p className="text-dim">Drill: {said(c.drill)}</p>
                   </>
                 )}
-                <p className="text-xs text-dim">Aim: {c.target}</p>
-                {theirs && <p className="text-xs text-dim">The other one: {VERDICTS[theirs.verdict].sign} {theirs.found}</p>}
+                <p className="text-xs text-dim">Aim: {said(c.target)}</p>
+                {theirs && <p className="text-xs text-dim">The other one: {VERDICTS[theirs.verdict].sign} {said(theirs.found)}</p>}
               </section>
             );
           })}

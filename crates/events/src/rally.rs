@@ -145,7 +145,8 @@ fn inputs(all: &[Measures], k: usize, mean: &[f32], scale: &[f32], out: &mut [f3
 pub struct Model {
     mean: Vec<f32>,
     scale: Vec<f32>,
-    /// `HIDDEN` rows of `INPUTS` weights and a bias, then the output's.
+    /// `HIDDEN` rows of `INPUTS` weights and a bias, then the output's: once for each
+    /// training run, which are asked together.
     weights: Vec<f32>,
     /// Cost of changing between play and no play when settling the answer.
     pub switch: f32,
@@ -182,7 +183,21 @@ fn normal(rng: &mut Rng) -> f32 {
     (far * (std::f64::consts::TAU * rng.unit()).cos()) as f32
 }
 
-pub fn train(lessons: &[Lesson], seed: u64) -> Model {
+/// Runs of the training that are asked together. In a hall unlike those learned from
+/// one run may see nothing where the others do.
+const RUNS: u64 = 4;
+
+pub fn train(lessons: &[Lesson]) -> Model {
+    let runs: Vec<Model> = std::thread::scope(|s| {
+        let running: Vec<_> = (1..=RUNS).map(|seed| s.spawn(move || train_once(lessons, seed))).collect();
+        running.into_iter().map(|r| r.join().expect("training stopped")).collect()
+    });
+    let weights = runs.iter().flat_map(|m| m.weights.iter().copied()).collect();
+    let [first, ..] = &runs[..] else { unreachable!() };
+    Model { weights, ..first.clone() }
+}
+
+fn train_once(lessons: &[Lesson], seed: u64) -> Model {
     const STEPS: usize = 4000;
     const BATCH: usize = 64;
     const RATE: f32 = 2e-3;
@@ -284,14 +299,17 @@ impl Model {
         (0..all.len())
             .map(|k| {
                 inputs(all, k, &self.mean, &self.scale, &mut x);
-                1.0 / (1.0 + (-forward(&self.weights, &x, &mut hidden)).exp())
+                let runs = self.weights.chunks_exact(WEIGHTS);
+                let count = runs.len() as f32;
+                let z = runs.map(|run| forward(run, &x, &mut hidden)).sum::<f32>() / count;
+                1.0 / (1.0 + (-z).exp())
             })
             .collect()
     }
 
     /// Whether the saved numbers fit this version of the finder.
     pub fn fits(&self) -> bool {
-        self.weights.len() == WEIGHTS && self.mean.len() == MEASURES && self.scale.len() == MEASURES
+        !self.weights.is_empty() && self.weights.len().is_multiple_of(WEIGHTS) && self.mean.len() == MEASURES && self.scale.len() == MEASURES
     }
 }
 
@@ -440,7 +458,8 @@ mod tests {
             }
             Lesson { measures, play }
         };
-        let model = train(&[make(&mut rng)], 1);
+        let lessons = [make(&mut rng)];
+        let model = train(&lessons);
         let unseen = make(&mut rng);
         let found = settle(&model.likelihood(&unseen.measures), model.switch);
         let marked: Vec<(i64, i64)> = (0..10)
@@ -448,6 +467,12 @@ mod tests {
             .collect();
         let s = score(&found, &marked, 1200 * STEP_MS);
         assert!(s.f1 > 0.95, "{s:?}");
+        // Four runs are asked together; a file with one is read as well.
+        let one = train_once(&lessons, 1);
+        assert!(model.fits() && one.fits() && model.weights.len() == 4 * one.weights.len());
+        assert_eq!(model.weights[..WEIGHTS], one.weights);
+        let cut = Model { weights: one.weights[1..].to_vec(), ..one.clone() };
+        assert!(!cut.fits());
     }
 
     #[test]

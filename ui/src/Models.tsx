@@ -5,7 +5,7 @@ import type { ModelFile } from "./bindings/ModelFile";
 
 const size = (bytes: number) => bytes < 1e9 ? `${(bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
 
-export function Models({ folder }: { folder: string }) {
+export function Models({ folder, library }: { folder: string; library: string }) {
   const [files, setFiles] = useState<ModelFile[] | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
   /** The models found to differ from the list, once the files have been read. */
@@ -30,6 +30,7 @@ export function Models({ folder }: { folder: string }) {
   return (
     <section className="card flex flex-col gap-3 text-sm" aria-label="Models">
       <h2 className="heading">Models</h2>
+      <p className="break-all text-dim">{folder.startsWith(library) ? "In the library's models folder." : `Not in this library: using the ones in ${folder}.`}</p>
       {problem && <p role="alert" className="text-warn">{problem}</p>}
       {files && (
         <>

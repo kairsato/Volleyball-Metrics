@@ -1,43 +1,47 @@
-//! The hall the match was played in, made from the video itself. Pictures taken
-//! across the whole video, with everyone left out, give the empty hall. A model
-//! that knows floor from wall says where the floor stops, which is where the
-//! walls are; a depth model, scaled to the floor, finds what stands on it. The
-//! picture is laid on the floor and walls, what it can't see is filled in from
-//! what it can, and standing things are cut out to stand where they were.
+//! The hall the match was played in, measured from the video itself. Pictures
+//! taken across the whole video, with everyone left out, give the empty hall. A
+//! model that knows floor from wall says where the floor stops, which is where
+//! the walls are. What colour the floor is and which way its boards run, and
+//! what colour each wall is and how high up that changes, are read off the
+//! picture. The replay draws clean surfaces from these: nothing filmed is laid
+//! on them, so no other sport's lines, things left about or smears come along.
 
-use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::channel;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use vball_geometry::Camera;
 use vball_store::Library;
-use vball_vision::depth::DepthModel;
 use vball_vision::manifest::Manifest;
 use vball_vision::runtime::Runtime;
 use vball_vision::segment::{GRID, Segmenter};
 
-use super::{DEPTH_MODEL, Progress, SEGMENT_MODEL};
+use super::{Progress, SEGMENT_MODEL};
 use crate::technique::{Boxes, camera};
 
 /// Changes when the hall is made differently, so it is made again.
-const MADE: u32 = 6;
+const MADE: u32 = 8;
 const FILE: &str = "hall.json";
 /// Pictures the empty hall is made from.
 const SAMPLES: usize = 48;
-const STEPS: usize = SAMPLES + 12;
+/// The most read at once.
+const READERS: usize = 12;
+const STEPS: usize = SAMPLES + 5;
 const WIDTH_CAP: u32 = 1920;
-/// Metres a texel on the floor and walls.
-const TEXEL: f64 = 0.025;
+/// Metres between the points of a wall that are looked at.
+const TEXEL: f64 = 0.05;
 const WALL_HEIGHT: f64 = 9.0;
-/// How far up a wall things left against it may reach, in metres.
-const CLUTTER: f64 = 1.0;
-/// The most standing things cut out.
-const CARDS: usize = 40;
-/// Nothing standing closer to the court than this is kept, so that the court
-/// and its surrounds hold only the players.
-const CLEAR: f64 = 2.5;
+/// The least height of a wall that is its own colour.
+const BAND: f64 = 0.6;
+/// Colours nearer than this, by `apart`, are the same paint in another light,
+/// on one wall and between two.
+const SAME: f32 = 15.0;
+const ALIKE: f32 = 24.0;
+/// How well a wall must be seen to have its own colours.
+const SURE: f32 = 0.22;
 
 /// Changed too much between pictures to be trusted.
 const GHOST: u8 = 1;
@@ -45,14 +49,8 @@ const GHOST: u8 = 1;
 const NET: u8 = 2;
 /// Floor.
 const GROUND: u8 = 4;
-/// Something standing on the floor.
+/// Something standing on the floor, or close beside it.
 const THING: u8 = 8;
-/// A thing or close beside one, kept off the floor and walls.
-const NEAR_THING: u8 = 16;
-/// Where enough around is coloured as the court floor is.
-const FLOORY: u8 = 32;
-/// A thing cut off by the picture's edge, so right by the camera.
-const BY_LENS: u8 = 64;
 
 /// ADE20K's numbers for what can be walked on.
 const GROUND_KINDS: [usize; 12] = [3, 6, 9, 11, 13, 28, 29, 46, 52, 54, 91, 94];
@@ -61,45 +59,43 @@ const STANDING_KINDS: [usize; 22] = [
     12, 15, 19, 23, 30, 31, 32, 33, 38, 41, 69, 75, 93, 95, 108, 110, 111, 112, 115, 119, 127, 138,
 ];
 
-#[derive(Serialize, Deserialize, TS, Clone, Debug)]
-pub struct Ground {
-    pub file: String,
-    /// The floor covered, in court metres.
-    pub x0: f32,
-    pub y0: f32,
-    pub x1: f32,
-    pub y1: f32,
+/// A stretch of a wall in one colour, up to `top` from where the one below stops.
+#[derive(Serialize, Deserialize, TS, Clone, Debug, PartialEq)]
+pub struct Band {
+    pub top: f32,
+    pub colour: [u8; 3],
 }
 
 /// A wall from `a` to `b`, which run left to right seen from inside the hall.
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 pub struct Wall {
-    pub file: String,
     pub a: [f32; 2],
     pub b: [f32; 2],
     /// Whether the floor's edge was seen there, rather than assumed.
     pub found: bool,
+    /// Its colours, from the floor up.
+    #[serde(default)]
+    pub bands: Vec<Band>,
 }
 
-/// Something standing on the floor, cut from the picture.
-#[derive(Serialize, Deserialize, TS, Clone, Debug)]
-pub struct Card {
-    pub file: String,
-    pub at: [f32; 2],
-    /// The way its picture faces, towards the camera.
-    pub facing: [f32; 2],
-    pub width: f32,
-    pub top: f32,
+/// Which way a wooden floor's boards run: across the court, as the net does, or
+/// along it.
+#[derive(Serialize, Deserialize, TS, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Boards {
+    Across,
+    Along,
 }
 
 #[derive(Serialize, Deserialize, TS, Clone, Debug)]
 pub struct Hall {
     pub stamp: String,
-    pub floor: Ground,
     pub walls: Vec<Wall>,
     pub height: f32,
-    pub cards: Vec<Card>,
     pub floor_colour: [u8; 3],
+    /// None if the floor isn't wood.
+    #[serde(default)]
+    pub boards: Option<Boards>,
     pub upper_colour: [u8; 3],
 }
 
@@ -111,17 +107,15 @@ pub fn from_another(hall: &Hall) -> bool {
 /// What a hall is made from; a change means making it again.
 fn stamp(library: &Library, id: i64, models: &Path, camera: &Camera) -> Result<String> {
     let manifest = Manifest::read(models)?;
-    let mut parts = vec![MADE.to_string()];
-    for name in [DEPTH_MODEL, SEGMENT_MODEL] {
-        parts.push(
-            manifest
-                .get(name)?
-                .sha256
-                .get(..12)
-                .context("no checksum")?
-                .to_string(),
-        );
-    }
+    let mut parts = vec![
+        MADE.to_string(),
+        manifest
+            .get(SEGMENT_MODEL)?
+            .sha256
+            .get(..12)
+            .context("no checksum")?
+            .to_string(),
+    ];
     let net = net_height(library, id)?;
     parts.extend(
         camera
@@ -186,12 +180,6 @@ impl Plate {
             x * self.camera.width / self.w as f64,
             y * self.camera.height / self.h as f64,
         ]
-    }
-
-    /// Where the line of sight through a pixel meets the floor.
-    fn floor_under(&self, at: usize) -> Option<[f64; 2]> {
-        let (x, y) = ((at % self.w) as f64 + 0.5, (at / self.w) as f64 + 0.5);
-        self.camera.floor_point(self.lens(x, y))
     }
 
     fn inside(&self, q: [f64; 2], margin: f64) -> bool {
@@ -304,44 +292,43 @@ fn sample(
     let times: Vec<f64> = (0..SAMPLES)
         .map(|i| duration_s * (0.03 + 0.94 * (i as f64 + 0.5) / SAMPLES as f64))
         .collect();
-    let mut frames = Vec::new();
-    let mut seen = Vec::new();
-    for (n, group) in times.chunks(4).enumerate() {
-        // A few at once: each seek is its own FFmpeg.
-        let read: Vec<Result<Option<vball_media::Frame>>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = group
-                .iter()
-                .map(|&t| {
-                    scope.spawn(move || vball_media::stream(path, Some(t + start_s), w, h)?.read())
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("a reader panicked"))
-                .collect()
-        });
-        for frame in read {
-            let Some(frame) = frame? else { continue };
-            let t_ms = frame.t_ms - (start_s * 1000.0).round() as i64;
-            let mut keep = vec![true; w as usize * h as usize];
-            for [x1, y1, x2, y2] in boxes.near(t_ms, 150) {
-                let (px, py) = ((x2 - x1) * 0.12, (y2 - y1) * 0.08);
-                let cols = (((x1 - px) * w as f32).max(0.0) as usize)
-                    ..(((x2 + px) * w as f32).ceil().max(0.0) as usize).min(w as usize);
-                let rows = (((y1 - py) * h as f32).max(0.0) as usize)
-                    ..(((y2 + py) * h as f32).ceil().max(0.0) as usize).min(h as usize);
-                if cols.is_empty() {
-                    continue;
+    // Several at once: each seek is its own FFmpeg, and most of it is waiting.
+    let readers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZero::get)
+        .clamp(4, READERS);
+    let next = AtomicUsize::new(0);
+    let (send, read) = channel();
+    let mut found = std::thread::scope(|scope| {
+        for _ in 0..readers {
+            let (send, next, times) = (send.clone(), &next, &times);
+            scope.spawn(move || {
+                while let Some(&t) = times.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let one = || -> Result<_> {
+                        let Some(frame) = vball_media::stream(path, Some(t + start_s), w, h)?.read()?
+                        else {
+                            return Ok(None);
+                        };
+                        let clear = clear(boxes, &frame, start_s, (w, h));
+                        Ok(Some((frame, clear)))
+                    };
+                    // Nobody is listening any more once one has failed.
+                    if send.send(one()).is_err() {
+                        return;
+                    }
                 }
-                for y in rows {
-                    keep[y * w as usize + cols.start..y * w as usize + cols.end].fill(false);
-                }
-            }
-            frames.push(frame.rgb);
-            seen.push(keep);
+            });
         }
-        progress("hall", (n + 1) * 4, STEPS)?;
-    }
+        drop(send);
+        let mut found = Vec::new();
+        for (n, one) in read.into_iter().enumerate() {
+            found.extend(one?);
+            progress("hall", n + 1, STEPS)?;
+        }
+        anyhow::Ok(found)
+    })?;
+    found.sort_by_key(|(frame, _)| frame.t_ms);
+    let (frames, seen): (Vec<_>, Vec<_>) =
+        found.into_iter().map(|(frame, clear)| (frame.rgb, clear)).unzip();
     if frames.len() < 8 {
         bail!("too little of the video could be read to make the hall");
     }
@@ -349,6 +336,26 @@ fn sample(
         frames,
         clear: seen,
     })
+}
+
+/// Which pixels of a picture nobody stands in front of.
+fn clear(boxes: &Boxes, frame: &vball_media::Frame, start_s: f64, (w, h): (u32, u32)) -> Vec<bool> {
+    let t_ms = frame.t_ms - (start_s * 1000.0).round() as i64;
+    let mut keep = vec![true; w as usize * h as usize];
+    for [x1, y1, x2, y2] in boxes.near(t_ms, 150) {
+        let (px, py) = ((x2 - x1) * 0.12, (y2 - y1) * 0.08);
+        let cols = (((x1 - px) * w as f32).max(0.0) as usize)
+            ..(((x2 + px) * w as f32).ceil().max(0.0) as usize).min(w as usize);
+        let rows = (((y1 - py) * h as f32).max(0.0) as usize)
+            ..(((y2 + py) * h as f32).ceil().max(0.0) as usize).min(h as usize);
+        if cols.is_empty() {
+            continue;
+        }
+        for y in rows {
+            keep[y * w as usize + cols.start..y * w as usize + cols.end].fill(false);
+        }
+    }
+    keep
 }
 
 /// Each pixel's middle value among the pictures where nobody stood, and how much
@@ -389,7 +396,18 @@ fn middle(frames: &[Vec<u8>], seen: &[Vec<bool>], w: usize, h: usize) -> (Vec<u8
                             values[k] = frames[f][at * 3 + c];
                         }
                         let (_, &mut m, _) = values[..n].select_nth_unstable(n / 2);
-                        pixel[c] = m;
+                        // Average the cluster around the temporal median to
+                        // suppress compression noise while rejecting players.
+                        let centre = m;
+                        let mut sum = 0u32;
+                        let mut count = 0u32;
+                        for &v in &values[..n] {
+                            if v.abs_diff(centre) <= 9 {
+                                sum += u32::from(v);
+                                count += 1;
+                            }
+                        }
+                        pixel[c] = ((sum + count / 2) / count) as u8;
                     }
                     let n = visible.len();
                     if n >= 5 {
@@ -528,9 +546,9 @@ fn share(marked: &[bool], w: usize, h: usize, r: usize) -> Vec<f32> {
         .collect()
 }
 
-/// Marks the floor: what the model calls floor, where enough around it is
-/// coloured as the court is, which keeps out dark curtains it takes for floor.
-/// Where the colour is right is marked too. Gives back the court's colour.
+/// Marks what the model calls floor where enough around it is coloured as the
+/// court is, which keeps out dark curtains it takes for floor, and what it says
+/// stands on it. Gives back the court's colour.
 fn mark_ground(plate: &mut Plate, kinds: &[u8]) -> Result<FloorColour> {
     let mut samples: [Vec<f32>; 3] = Default::default();
     for i in 0..45 {
@@ -570,14 +588,13 @@ fn mark_ground(plate: &mut Plate, kinds: &[u8]) -> Result<FloorColour> {
         .collect();
     let around = share(&alike, plate.w, plate.h, plate.w / 256);
     for (i, m) in plate.mask.iter_mut().enumerate() {
-        if around[i] > 0.35 {
-            *m |= if kinds[i] == 0 {
-                FLOORY | GROUND
-            } else {
-                FLOORY
-            };
+        match kinds[i] {
+            0 if around[i] > 0.35 => *m |= GROUND,
+            1 => *m |= THING,
+            _ => {}
         }
     }
+    grow(&mut plate.mask, plate.w, plate.h, THING, THING, 4);
     Ok(colour)
 }
 
@@ -748,23 +765,6 @@ fn crossing((a, al): (Side, Line), (b, bl): (Side, Line)) -> Option<[f64; 2]> {
     }
     let t = ((r[0] - p[0]) * d2[1] - (r[1] - p[1]) * d2[0]) / det;
     Some([p[0] + d1[0] * t, p[1] + d1[1] * t])
-}
-
-fn within(polygon: &[[f64; 2]], p: [f64; 2], margin: f64) -> bool {
-    // The hall is convex: inside means on the inner side of every wall.
-    let n = polygon.len();
-    let area: f64 = (0..n)
-        .map(|i| {
-            let (a, b) = (polygon[i], polygon[(i + 1) % n]);
-            a[0] * b[1] - b[0] * a[1]
-        })
-        .sum();
-    (0..n).all(|i| {
-        let (a, b) = (polygon[i], polygon[(i + 1) % n]);
-        let e = [b[0] - a[0], b[1] - a[1]];
-        let cross = e[0] * (p[1] - a[1]) - e[1] * (p[0] - a[0]);
-        cross * area.signum() >= margin * e[0].hypot(e[1])
-    })
 }
 
 /// Grows the pixels holding `from` by `by` pixels each way, marking them `bit`.
@@ -948,928 +948,217 @@ fn window(values: &[f32], w: usize, h: usize, r: usize, pick: fn(f32, f32) -> f3
     out
 }
 
-/// `values` with every bump narrower than `r` either side cut off: the least
-/// around each, then the most around that.
-fn opening(values: &[f32], w: usize, h: usize, r: usize) -> Vec<f32> {
-    window(&window(values, w, h, r, f32::min), w, h, r, f32::max)
+/// How far apart two colours are. Light falls off up a wall, so brightness
+/// counts for half.
+fn apart(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let (a, b) = (ycc(a), ycc(b));
+    let [y, cb, cr] = std::array::from_fn(|k| a[k] - b[k]);
+    (0.25 * y * y + cb * cb + cr * cr).sqrt()
 }
 
-/// Inverse distance against the model's value, fitted so that what stands on
-/// the floor, and lines, count for little.
-fn fit_inverse(known: &[(f64, f64)]) -> Result<(f64, f64)> {
-    let mut weights = vec![1.0; known.len()];
-    let (mut a, mut b) = (0.0, 0.0);
-    for _ in 0..20 {
-        let (mut sw, mut sx, mut sy, mut sxx, mut sxy) = (0.0, 0.0, 0.0, 0.0, 0.0);
-        for (&(d, inverse), &w) in known.iter().zip(&weights) {
-            sw += w;
-            sx += w * d;
-            sy += w * inverse;
-            sxx += w * d * d;
-            sxy += w * d * inverse;
-        }
-        let det = sw * sxx - sx * sx;
-        if det.abs() < 1e-12 {
-            bail!("the depth model saw no depth in the floor");
-        }
-        a = (sw * sxy - sx * sy) / det;
-        b = (sy - a * sx) / sw;
-        let mut off: Vec<f32> = known
-            .iter()
-            .map(|&(d, v)| (a * d + b - v).abs() as f32)
-            .collect();
-        let scale = 1.4826 * f64::from(median(&mut off)) + 1e-9;
-        for (w, &(d, v)) in weights.iter_mut().zip(known) {
-            *w = 1.0 / (1.0 + ((a * d + b - v) / (2.0 * scale)).powi(2));
-        }
+/// Whether a colour could be a wooden floor's: from orange to yellow.
+fn wooden([r, g, b]: [f32; 3]) -> bool {
+    r > g && g > b && r - b > 0.12 * r && g - b > 0.25 * (r - b)
+}
+
+/// Which way the boards run: the brightness changes from one strip to the next,
+/// so more across them than along. Read where strips are plain to see, off the
+/// lines, and left at the way the hall is longer if they never are.
+fn boards(plate: &Plate, floor: &FloorColour, corners: &[[f64; 2]]) -> Option<Boards> {
+    /// About the width of a strip.
+    const STEP: f64 = 0.07;
+    if !wooden(floor.rgb()) {
+        return None;
     }
-    Ok((a, b))
-}
-
-/// How far each cell of a look at part of the picture stands above the floor
-/// around it.
-struct Rise {
-    width: usize,
-    height: usize,
-    over: Vec<f32>,
-    /// Where on the floor plan each cell's point is.
-    place: Vec<[f32; 2]>,
-}
-
-/// The depth model's depth for a crop, scaled so the floor in it comes out flat,
-/// less the lower envelope of its surroundings. `None` if too little floor is
-/// in the crop to scale by.
-fn rise(model: &mut DepthModel, plate: &Plate, crop: [usize; 4]) -> Result<Option<Rise>> {
-    let [x0, y0, cw, ch] = crop;
-    let d = model.estimate(&plate.crop(crop), (cw as u32, ch as u32))?;
-    let cells: Vec<(usize, [f64; 3], [f64; 3])> = (0..d.width * d.height)
-        .map(|i| {
-            let x = x0 as f64 + ((i % d.width) as f64 + 0.5) * cw as f64 / d.width as f64;
-            let y = y0 as f64 + ((i / d.width) as f64 + 0.5) * ch as f64 / d.height as f64;
-            let at = (y as usize).min(plate.h - 1) * plate.w + (x as usize).min(plate.w - 1);
-            let (eye, ray) = plate.camera.sight(plate.lens(x, y));
-            (at, eye, ray)
-        })
-        .collect();
-    let known: Vec<(f64, f64)> = cells
-        .iter()
-        .zip(&d.values)
-        .filter(|&(&(at, _, ray), _)| {
-            plate.mask[at] & (GROUND | GHOST | NET) == GROUND && ray[2] < -1e-6
-        })
-        .map(|(&(_, eye, ray), &v)| (f64::from(v), ray[2] / -eye[2]))
-        .collect();
-    if known.len() < 500 {
-        return Ok(None);
-    }
-    let (a, b) = fit_inverse(&known)?;
-    let (z, place): (Vec<f32>, Vec<[f32; 2]>) = cells
-        .iter()
-        .zip(&d.values)
-        .map(|(&(_, eye, ray), &v)| {
-            let inverse = (a * f64::from(v) + b).max(1.0 / 90.0);
-            let p: [f64; 3] = std::array::from_fn(|k| eye[k] + ray[k] / inverse);
-            ((p[2] as f32).clamp(-2.0, 8.0), [p[0] as f32, p[1] as f32])
-        })
-        .unzip();
-    let base = opening(&z, d.width, d.height, d.width / 22);
-    Ok(Some(Rise {
-        width: d.width,
-        height: d.height,
-        over: z.iter().zip(base).map(|(z, b)| z - b).collect(),
-        place,
-    }))
-}
-
-/// Marks what stands on the floor inside the walls: what stands out from it by
-/// depth, in the whole picture or in closer looks that see far things larger,
-/// and what the segmentation model calls a standing thing and depth agrees rises
-/// at all. A line it calls a fence lies flat, and counts as floor. Gives back
-/// where on the floor plan each pixel's point was found, closer looks first.
-fn mark_things(
-    plate: &mut Plate,
-    model: &mut DepthModel,
-    kinds: &[u8],
-    floor: &FloorColour,
-    hall: &[[f64; 2]],
-) -> Result<Vec<[f32; 2]>> {
-    let (w, h) = (plate.w, plate.h);
-    let mut standing = vec![false; w * h];
-    // Whether any look saw it rise at all.
-    let mut raised = vec![false; w * h];
-    let mut place = vec![[f32::NAN; 2]; w * h];
-    if let Some(r) = rise(model, plate, [0, 0, w, h])? {
-        for i in 0..w * h {
-            let cell = (i / w) * r.height / h * r.width + (i % w) * r.width / w;
-            standing[i] = r.over[cell] > 0.15;
-            raised[i] = r.over[cell] > 0.05;
-            place[i] = r.place[cell];
-        }
-    }
-    let mut votes = vec![0u8; w * h];
-    let mut looks = vec![0u8; w * h];
-    let (tw, th) = (w / 3, h / 3);
-    for &y0 in &spots(h, th, th / 2) {
-        for &x0 in &spots(w, tw, tw / 2) {
-            let Some(r) = rise(model, plate, [x0, y0, tw, th])? else {
+    let extent = |k: usize| {
+        let v = corners.iter().map(|c| c[k]);
+        v.clone().fold(f64::NEG_INFINITY, f64::max) - v.fold(f64::INFINITY, f64::min)
+    };
+    let (mut change, mut n) = ([0.0f32; 2], 0);
+    for j in 0..700 {
+        for i in 0..500 {
+            let p = [f64::from(i) * 0.05 - 8.0, f64::from(j) * 0.05 - 8.0];
+            let to = [[p[0] + STEP, p[1]], [p[0], p[1] + STEP]];
+            let Some(here) = plate.project([p[0], p[1], 0.0]) else {
                 continue;
             };
-            // Only the middle of each look, but right up to the picture's edges.
-            let inner = |at: usize, side: usize, long: usize| {
-                let margin = side / 8;
-                (if at == 0 { 0 } else { at + margin })..(if at + side >= long {
-                    long
-                } else {
-                    at + side - margin
-                })
+            let clear = to.iter().all(|t| {
+                plate
+                    .project([t[0], t[1], 0.0])
+                    .is_some_and(|q| (q[0] - here[0]).hypot(q[1] - here[1]) >= 4.0)
+            });
+            if !clear {
+                continue;
+            }
+            let see = |p: [f64; 2]| {
+                plate
+                    .see([p[0], p[1], 0.0], GROUND, GHOST | NET | THING)
+                    .filter(|&c| floor.like(c) > 0.2)
+                    .map(luminance)
             };
-            for y in inner(y0, th, h) {
-                for x in inner(x0, tw, w) {
-                    let cell = (y - y0) * r.height / th * r.width + (x - x0) * r.width / tw;
-                    looks[y * w + x] += 1;
-                    votes[y * w + x] += u8::from(r.over[cell] > 0.12);
-                    raised[y * w + x] |= r.over[cell] > 0.05;
-                    place[y * w + x] = r.place[cell];
+            if let (Some(c), Some(x), Some(y)) = (see(p), see(to[0]), see(to[1])) {
+                change[0] += (x - c).abs();
+                change[1] += (y - c).abs();
+                n += 1;
+            }
+        }
+    }
+    let [across, along] = change;
+    let longer = extent(0) > extent(1);
+    let sure = n >= 300 && across.max(along) > 1.1 * across.min(along);
+    Some(if if sure { across < along } else { longer } {
+        Boards::Across
+    } else {
+        Boards::Along
+    })
+}
+
+/// The commonest colour in a row, and the share of the row that is it: the wall
+/// rather than its doors, windows and boards, even where they are most of it.
+fn commonest(row: &[[f32; 3]]) -> ([f32; 3], f32) {
+    // A sample of the row is plenty to find it by.
+    let step = row.len().div_ceil(80);
+    let near = |c: [f32; 3]| row.iter().filter(move |&&o| apart(c, o) < SAME * 0.6);
+    let middle = row
+        .iter()
+        .step_by(step.max(1))
+        .copied()
+        .max_by_key(|&c| near(c).count())
+        .unwrap_or_default();
+    let close: Vec<[f32; 3]> = near(middle).copied().collect();
+    (
+        std::array::from_fn(|k| median(&mut close.iter().map(|c| c[k]).collect::<Vec<_>>())),
+        close.len() as f32 / row.len().max(1) as f32,
+    )
+}
+
+/// The colour of a wall at each height, from the floor up, where enough of it
+/// was seen, and how well it was: the share seen that is plain wall.
+fn rows(plate: &Plate, a: [f64; 2], b: [f64; 2]) -> (Vec<Option<[f32; 3]>>, f32) {
+    let w = (((b[0] - a[0]).hypot(b[1] - a[1]) / TEXEL).ceil() as usize).max(2);
+    let h = (WALL_HEIGHT / TEXEL).round() as usize;
+    let mut seen = 0.0;
+    let rows = (0..h)
+        .map(|j| {
+            let z = (j as f64 + 0.5) * TEXEL;
+            let mut row = Vec::new();
+            for i in 0..w {
+                let s = (i as f64 + 0.5) / w as f64;
+                let p = [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, z];
+                if let Some(c) = plate.see(p, 0, GROUND | GHOST | NET | THING) {
+                    row.push(c);
                 }
             }
-        }
-    }
-    for i in 0..w * h {
-        let closer = votes[i] > 0 && votes[i] * 2 >= looks[i];
-        // Things against a wall are left to be painted on it.
-        if (standing[i] || closer || (kinds[i] == 1 && raised[i]))
-            && plate.mask[i] & NET == 0
-            && plate.floor_under(i).is_some_and(|p| within(hall, p, 1.2))
-        {
-            plate.mask[i] |= THING;
-        }
-        if kinds[i] == 1 && !raised[i] && plate.mask[i] & FLOORY != 0 {
-            plate.mask[i] |= GROUND;
-        }
-    }
-    grow(&mut plate.mask, w, h, THING, NEAR_THING, 4);
-    // Something right by the camera, a head say, has a blurred rim far wider
-    // than that: clear well round it.
-    for patch in by_lens(kinds, w, h) {
-        patch.iter().for_each(|&i| plate.mask[i] |= BY_LENS);
-    }
-    grow(&mut plate.mask, w, h, BY_LENS, NEAR_THING, w / 48);
-    // A thing's foot, where its rise is too slight to see, smears onto the
-    // floor: clear a little below each thing, and further down what isn't floor
-    // coloured, down to where it stands.
-    let below = h / 80;
-    for i in (0..w * h).rev() {
-        if plate.mask[i] & THING != 0 {
-            (1..=below)
-                .map(|k| i + k * w)
-                .take_while(|&j| j < w * h)
-                .for_each(|j| plate.mask[j] |= NEAR_THING);
-        }
-    }
-    for i in 0..w * h {
-        if plate.mask[i] & THING == 0 || place[i][0].is_nan() {
-            continue;
-        }
-        for at in foot(plate, i, place[i]) {
-            if plate.mask[at] & THING == 0 && unlike_floor(plate, floor, at) {
-                plate.mask[at] |= NEAR_THING;
-            }
-        }
-    }
-    Ok(place)
+            (row.len() * 8 >= w).then(|| {
+                let (colour, share) = commonest(&row);
+                seen += share * row.len() as f32;
+                colour
+            })
+        })
+        .collect();
+    (rows, seen / (w * h) as f32)
 }
 
-/// The shapes the model calls standing things that the picture's sides or bottom
-/// cut off, so likely right by the camera. Thin ones are lines it mistook.
-fn by_lens(kinds: &[u8], w: usize, h: usize) -> Vec<Vec<usize>> {
-    let mut out = patches(kinds, w, h, 1);
-    out.retain(|patch| {
-        let (xs, ys): (Vec<usize>, Vec<usize>) = patch.iter().map(|&i| (i % w, i / w)).unzip();
-        let ends = |v: &[usize]| {
-            (
-                v.iter().min().copied().unwrap_or(0),
-                v.iter().max().copied().unwrap_or(0),
-            )
-        };
-        let ((x0, x1), (y0, y1)) = (ends(&xs), ends(&ys));
-        let edge = x0 == 0 || x1 + 1 == w || y1 + 1 == h;
-        edge && patch.len() >= (w / 48).pow(2) && patch.len() * 3 >= (x1 - x0 + 1) * (y1 - y0 + 1)
-    });
-    out
-}
-
-/// The pixels from `i` down to where the point of the floor plan under it would
-/// be, and a little past it, as that point is only as good as the depth.
-fn foot(plate: &Plate, i: usize, place: [f32; 2]) -> Vec<usize> {
-    let Some(q) = plate.project([f64::from(place[0]), f64::from(place[1]), 0.0]) else {
-        return Vec::new();
+/// A wall's one or two colours, by how it looks at each height, and how far
+/// from them its rows are. None if too little of its height was seen.
+fn bands(rows: &[Option<[f32; 3]>]) -> Option<(Vec<Band>, f32)> {
+    let known: Vec<(usize, [f32; 3])> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(j, c)| c.map(|c| (j, c)))
+        .collect();
+    let least = (BAND / TEXEL) as usize;
+    if known.len() < 2 * least {
+        return None;
+    }
+    let middle = |part: &[(usize, [f32; 3])]| -> [f32; 3] {
+        std::array::from_fn(|k| median(&mut part.iter().map(|p| p.1[k]).collect::<Vec<_>>()))
     };
-    let (x, y) = ((i % plate.w) as f64, (i / plate.w) as f64);
-    let down = (q[1] - y).clamp(1.0, 80.0);
-    let lean = (q[0] - x) / down;
-    (1..=down as usize + 16)
-        .filter_map(|k| {
-            let p = [x + lean * (k as f64).min(down), y + k as f64];
-            plate.inside(p, 0.0).then(|| plate.index(p))
+    let off = |part: &[(usize, [f32; 3])]| {
+        let m = middle(part);
+        part.iter().map(|p| apart(p.1, m)).sum::<f32>()
+    };
+    let (at, two) = (least..=known.len() - least)
+        .map(|at| (at, off(&known[..at]) + off(&known[at..])))
+        .min_by(|a, b| a.1.total_cmp(&b.1))?;
+    let (low, high) = (middle(&known[..at]), middle(&known[at..]));
+    let n = known.len() as f32;
+    let top = WALL_HEIGHT as f32;
+    Some(if apart(low, high) < SAME {
+        let band = Band {
+            top,
+            colour: to_u8(middle(&known)),
+        };
+        (vec![band], off(&known) / n)
+    } else {
+        let joint = (known[at - 1].0 + known[at].0 + 1) as f32 / 2.0 * TEXEL as f32;
+        let bands = [(joint, low), (top, high)].map(|(top, colour)| Band {
+            top,
+            colour: to_u8(colour),
+        });
+        (bands.to_vec(), two / n)
+    })
+}
+
+/// Whether two walls are painted alike, whatever the height they change at.
+fn alike(a: &[Band], b: &[Band]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            apart(a.colour.map(f32::from), b.colour.map(f32::from)) < ALIKE
+        })
+}
+
+/// The colours of every wall. The one seen best says how high up those of all
+/// painted like it change, so the hall goes round in one piece, and each colour
+/// is as it is where it is seen lightest: shade, and shutters taken for wall,
+/// only darken it. Those hardly seen are taken to be like it. One plainly seen
+/// to be different, a curtain say, keeps its own.
+fn paint(seen: &[(Vec<Option<[f32; 3]>>, f32)]) -> Vec<Vec<Band>> {
+    let own: Vec<Option<(Vec<Band>, f32)>> = seen
+        .iter()
+        .map(|(rows, share)| {
+            bands(rows).map(|(bands, off)| (bands, share * (1.0 - off / 40.0).max(0.0)))
+        })
+        .collect();
+    let mut best = own
+        .iter()
+        .flatten()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or_else(
+            || {
+                vec![Band {
+                    top: WALL_HEIGHT as f32,
+                    colour: [200, 198, 190],
+                }]
+            },
+            |b| b.0.clone(),
+        );
+    let same: Vec<&Vec<Band>> = own
+        .iter()
+        .flatten()
+        .filter(|(bands, sure)| *sure > SURE && alike(bands, &best))
+        .map(|(bands, _)| bands)
+        .collect();
+    let lightest: Vec<Option<[u8; 3]>> = (0..best.len())
+        .map(|k| {
+            same.iter()
+                .map(|bands| bands[k].colour)
+                .max_by(|a, b| luminance(a.map(f32::from)).total_cmp(&luminance(b.map(f32::from))))
+        })
+        .collect();
+    for (band, colour) in best.iter_mut().zip(lightest) {
+        band.colour = colour.unwrap_or(band.colour);
+    }
+    own.into_iter()
+        .map(|wall| match wall {
+            Some((bands, sure)) if sure > SURE && !alike(&bands, &best) => bands,
+            _ => best.clone(),
         })
         .collect()
-}
-
-/// Whether a pixel is plainly neither floor nor a white line on it.
-fn unlike_floor(plate: &Plate, floor: &FloorColour, at: usize) -> bool {
-    let c: [f32; 3] = std::array::from_fn(|k| f32::from(plate.rgb[at * 3 + k]));
-    floor.like(c) < 0.25 && luminance(c) < 180.0
-}
-
-fn png(w: usize, h: usize, alpha: bool, data: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, w as u32, h as u32);
-    encoder.set_color(if alpha {
-        png::ColorType::Rgba
-    } else {
-        png::ColorType::Rgb
-    });
-    encoder.set_depth(png::BitDepth::Eight);
-    let mut writer = encoder.write_header()?;
-    writer.write_image_data(data)?;
-    writer.finish()?;
-    Ok(out)
 }
 
 fn to_u8(c: [f32; 3]) -> [u8; 3] {
     c.map(|v| v.round().clamp(0.0, 255.0) as u8)
-}
-
-/// How many texels each is from an unseen one, up to `most`.
-fn from_unseen(texels: &[Option<[f32; 3]>], w: usize, most: usize) -> Vec<usize> {
-    let n = texels.len();
-    let mut far: Vec<usize> = texels
-        .iter()
-        .map(|t| if t.is_some() { most } else { 0 })
-        .collect();
-    for k in 0..n {
-        if k % w > 0 {
-            far[k] = far[k].min(far[k - 1] + 1);
-        }
-        if k >= w {
-            far[k] = far[k].min(far[k - w] + 1);
-        }
-    }
-    for k in (0..n).rev() {
-        if k % w + 1 < w {
-            far[k] = far[k].min(far[k + 1] + 1);
-        }
-        if k + w < n {
-            far[k] = far[k].min(far[k + w] + 1);
-        }
-    }
-    far
-}
-
-/// Lays the fill where nothing was seen, blending into what was over a few texels.
-fn blend(texels: &[Option<[f32; 3]>], w: usize, fill: impl Fn(usize) -> [f32; 3]) -> Vec<u8> {
-    const OVER: usize = 6;
-    let far = from_unseen(texels, w, OVER);
-    let mut out = vec![0u8; texels.len() * 3];
-    for (k, texel) in texels.iter().enumerate() {
-        let under = fill(k);
-        let colour = match texel {
-            Some(seen) => {
-                let f = far[k] as f32 / OVER as f32;
-                std::array::from_fn(|c| under[c] + (seen[c] - under[c]) * f)
-            }
-            None => under,
-        };
-        out[k * 3..][..3].copy_from_slice(&to_u8(colour));
-    }
-    out
-}
-
-/// A colour for every texel: the seen ones, and where none were, the colours
-/// around, smoothed over ever larger stretches.
-fn smooth(texels: &[Option<[f32; 3]>], w: usize, h: usize, fallback: [f32; 3]) -> Vec<[f32; 3]> {
-    let (colour, weight): (Vec<[f32; 3]>, Vec<f32>) = texels
-        .iter()
-        .map(|t| t.map_or(([0.0; 3], 0.0), |c| (c, 1.0)))
-        .unzip();
-    pull(&colour, &weight, w, h, fallback)
-}
-
-/// Push and pull: average down to half size, fill that, and take from it what
-/// is missing at this size.
-fn pull(
-    colour: &[[f32; 3]],
-    weight: &[f32],
-    w: usize,
-    h: usize,
-    fallback: [f32; 3],
-) -> Vec<[f32; 3]> {
-    if weight.iter().all(|&v| v >= 1.0) {
-        return colour.to_vec();
-    }
-    if w == 1 && h == 1 {
-        return vec![if weight[0] > 0.0 { colour[0] } else { fallback }];
-    }
-    let (hw, hh) = (w.div_ceil(2), h.div_ceil(2));
-    let mut half = vec![[0.0f32; 3]; hw * hh];
-    let mut held = vec![0.0f32; hw * hh];
-    for y in 0..h {
-        for x in 0..w {
-            let (at, to) = (y * w + x, (y / 2) * hw + x / 2);
-            held[to] += weight[at];
-            for c in 0..3 {
-                half[to][c] += colour[at][c] * weight[at];
-            }
-        }
-    }
-    for (colour, held) in half.iter_mut().zip(held.iter_mut()) {
-        if *held > 0.0 {
-            colour.iter_mut().for_each(|v| *v /= *held);
-        }
-        *held = held.min(1.0);
-    }
-    let coarse = pull(&half, &held, hw, hh, fallback);
-    (0..w * h)
-        .map(|at| {
-            let (x, y) = (at % w, at / w);
-            let k = weight[at].min(1.0);
-            if k >= 1.0 {
-                return colour[at];
-            }
-            // Between the four coarse texels around.
-            let (u, v) = ((x as f32 - 0.5) / 2.0, (y as f32 - 0.5) / 2.0);
-            let (u, v) = (u.clamp(0.0, hw as f32 - 1.0), v.clamp(0.0, hh as f32 - 1.0));
-            let (x0, y0) = (u as usize, v as usize);
-            let (x1, y1) = ((x0 + 1).min(hw - 1), (y0 + 1).min(hh - 1));
-            let (fx, fy) = (u.fract(), v.fract());
-            std::array::from_fn(|c| {
-                let top = coarse[y0 * hw + x0][c] * (1.0 - fx) + coarse[y0 * hw + x1][c] * fx;
-                let bottom = coarse[y1 * hw + x0][c] * (1.0 - fx) + coarse[y1 * hw + x1][c] * fx;
-                colour[at][c] * k + (top * (1.0 - fy) + bottom * fy) * (1.0 - k)
-            })
-        })
-        .collect()
-}
-
-/// Where a tile `side` long, laid back and forth, is at `i`.
-fn folded(i: isize, side: usize) -> usize {
-    let t = i.rem_euclid(2 * side as isize) as usize;
-    if t < side { t } else { 2 * side - 1 - t }
-}
-
-/// The side of the patch of boards laid over unseen floor, in texels.
-const GRAIN: usize = 48;
-
-/// The boards of a stretch of plain floor, as each texel's difference from its
-/// surroundings, preferring one near the camera, where they are sharpest.
-fn grain(
-    texels: &[Option<[f32; 3]>],
-    w: usize,
-    h: usize,
-    floor: &FloorColour,
-) -> Option<Vec<[f32; 3]>> {
-    if w < GRAIN || h < GRAIN {
-        return None;
-    }
-    let plain: Vec<bool> = texels
-        .iter()
-        .map(|t| t.is_some_and(|c| floor.like(c) > 0.3))
-        .collect();
-    let mut best: Option<(f32, usize, usize)> = None;
-    for y in (0..=h - GRAIN).step_by(16) {
-        for x in (0..=w - GRAIN).step_by(16) {
-            let cells =
-                || (0..GRAIN).flat_map(move |j| (0..GRAIN).map(move |i| (y + j) * w + x + i));
-            if !cells().all(|k| texels[k].is_some()) {
-                continue;
-            }
-            let share = cells().filter(|&k| plain[k]).count() as f32 / (GRAIN * GRAIN) as f32;
-            let score = share + 0.05 * x as f32 / w as f32;
-            if share > 0.85 && best.is_none_or(|b| score > b.0) {
-                best = Some((score, x, y));
-            }
-        }
-    }
-    let (_, x, y) = best?;
-    let patch: Vec<[f32; 3]> = (0..GRAIN * GRAIN)
-        .map(|k| texels[(y + k / GRAIN) * w + x + k % GRAIN].unwrap_or_default())
-        .collect();
-    let around: [Vec<f32>; 3] = std::array::from_fn(|c| {
-        (0..GRAIN * GRAIN)
-            .map(|k| {
-                let (i, j) = (k % GRAIN, k / GRAIN);
-                let (mut sum, mut n) = (0.0, 0.0);
-                for jj in j.saturating_sub(6)..(j + 7).min(GRAIN) {
-                    for ii in i.saturating_sub(6)..(i + 7).min(GRAIN) {
-                        sum += patch[jj * GRAIN + ii][c];
-                        n += 1.0;
-                    }
-                }
-                sum / n
-            })
-            .collect()
-    });
-    Some(
-        (0..GRAIN * GRAIN)
-            .map(|k| std::array::from_fn(|c| patch[k][c] - around[c][k]))
-            .collect(),
-    )
-}
-
-/// How much lighter or darker what was seen is than what would fill it in (the
-/// floor's mirror image, say), over stretches of 80 cm, going by where there
-/// are both.
-fn shifts(
-    seen: &[Option<[f32; 3]>],
-    mirror: &[Option<[f32; 3]>],
-    w: usize,
-    h: usize,
-) -> Vec<[f32; 3]> {
-    const BLOCK: usize = 32;
-    let (bw, bh) = (w.div_ceil(BLOCK), h.div_ceil(BLOCK));
-    let mut sum = vec![[0.0f32; 3]; bw * bh];
-    let mut count = vec![0usize; bw * bh];
-    for (k, (s, m)) in seen.iter().zip(mirror).enumerate() {
-        if let (Some(s), Some(m)) = (s, m) {
-            let block = k / w / BLOCK * bw + k % w / BLOCK;
-            (0..3).for_each(|c| sum[block][c] += s[c] - m[c]);
-            count[block] += 1;
-        }
-    }
-    let blocks: Vec<Option<[f32; 3]>> = sum
-        .iter()
-        .zip(&count)
-        .map(|(s, &n)| {
-            (n >= BLOCK * BLOCK / 8).then(|| s.map(|v| (v / n as f32).clamp(-40.0, 40.0)))
-        })
-        .collect();
-    let filled = smooth(&blocks, bw, bh, [0.0; 3]);
-    (0..w * h)
-        .map(|k| {
-            let x = ((k % w) as f32 / BLOCK as f32 - 0.5).clamp(0.0, (bw - 1) as f32);
-            let y = ((k / w) as f32 / BLOCK as f32 - 0.5).clamp(0.0, (bh - 1) as f32);
-            let (x0, y0) = (x as usize, y as usize);
-            let (x1, y1) = ((x0 + 1).min(bw - 1), (y0 + 1).min(bh - 1));
-            let (fx, fy) = (x - x0 as f32, y - y0 as f32);
-            std::array::from_fn(|c| {
-                let top = filled[y0 * bw + x0][c] * (1.0 - fx) + filled[y0 * bw + x1][c] * fx;
-                let bottom = filled[y1 * bw + x0][c] * (1.0 - fx) + filled[y1 * bw + x1][c] * fx;
-                top * (1.0 - fy) + bottom * fy
-            })
-        })
-        .collect()
-}
-
-/// The floor seen from above: the picture where the floor is seen; where it
-/// isn't, its mirror image across the net or the middle of the court, as courts
-/// tend to be; and elsewhere the colour around with the grain of the boards.
-fn floor_texture(plate: &Plate, ground: &Ground, floor: &FloorColour) -> (usize, usize, Vec<u8>) {
-    let w = ((f64::from(ground.x1 - ground.x0) / TEXEL).ceil() as usize).clamp(2, 2400);
-    let h = ((f64::from(ground.y1 - ground.y0) / TEXEL).ceil() as usize).clamp(2, 2400);
-    let reject = GHOST | NET | NEAR_THING;
-    let spot = |k: usize| {
-        let x = f64::from(ground.x0)
-            + ((k % w) as f64 + 0.5) / w as f64 * f64::from(ground.x1 - ground.x0);
-        let y = f64::from(ground.y0)
-            + ((k / w) as f64 + 0.5) / h as f64 * f64::from(ground.y1 - ground.y0);
-        [x, y]
-    };
-    let direct: Vec<Option<[f32; 3]>> = (0..w * h)
-        .map(|k| {
-            let [x, y] = spot(k);
-            plate.see([x, y, 0.0], GROUND, reject)
-        })
-        .collect();
-    let mirrored: Vec<Option<[f32; 3]>> = (0..w * h)
-        .map(|k| {
-            let [x, y] = spot(k);
-            // Courts mirror; the hall beyond them may not.
-            if !(-2.0..=11.0).contains(&x) || !(-2.0..=20.0).contains(&y) {
-                return None;
-            }
-            [[x, 18.0 - y], [9.0 - x, y], [9.0 - x, 18.0 - y]]
-                .iter()
-                .filter_map(|&[a, b]| plate.see([a, b, 0.0], GROUND, reject))
-                .find(|&c| floor.like(c) > 0.05 || luminance(c) > 170.0)
-        })
-        .collect();
-    let shift = shifts(&direct, &mirrored, w, h);
-    let texels: Vec<Option<[f32; 3]>> = (0..w * h)
-        .map(|k| {
-            direct[k].or_else(|| mirrored[k].map(|m| std::array::from_fn(|c| m[c] + shift[k][c])))
-        })
-        .collect();
-    let under = smooth(&texels, w, h, floor.rgb());
-    let boards = grain(&texels, w, h, floor);
-    let out = blend(&texels, w, |k| {
-        let Some(boards) = &boards else {
-            return under[k];
-        };
-        let at = folded((k / w) as isize, GRAIN) * GRAIN + folded((k % w) as isize, GRAIN);
-        std::array::from_fn(|c| under[k][c] + boards[at][c])
-    });
-    (w, h, out)
-}
-
-/// A wall's seen texels: width, height, and the colour where it was seen.
-struct Texels {
-    w: usize,
-    h: usize,
-    texels: Vec<Option<[f32; 3]>>,
-}
-
-/// A wall seen from inside, top row first, where the picture shows it.
-fn wall_texture(plate: &Plate, a: [f64; 2], b: [f64; 2]) -> Texels {
-    let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-    let w = ((length / TEXEL).ceil() as usize).clamp(2, 2400);
-    let h = (WALL_HEIGHT / TEXEL).ceil() as usize;
-    let texels = (0..w * h)
-        .map(|k| {
-            let s = ((k % w) as f64 + 0.5) / w as f64;
-            let z = WALL_HEIGHT * (1.0 - ((k / w) as f64 + 0.5) / h as f64);
-            plate.see(
-                [a[0] + (b[0] - a[0]) * s, a[1] + (b[1] - a[1]) * s, z],
-                0,
-                GROUND | GHOST | NET | NEAR_THING,
-            )
-        })
-        .collect();
-    Texels { w, h, texels }
-}
-
-/// The middle colour of each row that has enough seen.
-fn rows_of(wall: &Texels) -> Vec<Option<[f32; 3]>> {
-    wall.texels
-        .chunks(wall.w)
-        .map(|row| {
-            let seen: Vec<[f32; 3]> = row.iter().flatten().copied().collect();
-            (seen.len() * 12 >= wall.w).then(|| {
-                std::array::from_fn(|c| median(&mut seen.iter().map(|p| p[c]).collect::<Vec<_>>()))
-            })
-        })
-        .collect()
-}
-
-/// Fills rows without a colour from the nearest row below or above with one.
-fn spread_rows(rows: &mut [Option<[f32; 3]>], fallback: [f32; 3]) {
-    let known: Vec<(usize, [f32; 3])> = rows
-        .iter()
-        .enumerate()
-        .filter_map(|(i, r)| r.map(|c| (i, c)))
-        .collect();
-    for (i, row) in rows.iter_mut().enumerate() {
-        if row.is_none() {
-            *row = Some(
-                known
-                    .iter()
-                    .min_by_key(|k| k.0.abs_diff(i))
-                    .map_or(fallback, |k| k.1),
-            );
-        }
-    }
-}
-
-/// The columns of a wall that make the best sample of it to repeat where it
-/// wasn't seen: the most seen, and the plainest, up to 4.5 m. With how good
-/// they are, 1 being all seen and featureless.
-fn sample_columns(wall: &Texels, width: usize) -> Option<(usize, f32)> {
-    if wall.w < width {
-        return None;
-    }
-    let low = wall.h / 2..wall.h;
-    let columns: Vec<(f32, Option<f32>)> = (0..wall.w)
-        .map(|i| {
-            let seen: Vec<f32> = low
-                .clone()
-                .filter_map(|j| wall.texels[j * wall.w + i].map(luminance))
-                .collect();
-            let share = seen.len() as f32 / low.len() as f32;
-            let mean = (!seen.is_empty()).then(|| seen.iter().sum::<f32>() / seen.len() as f32);
-            (share, mean)
-        })
-        .collect();
-    (0..=wall.w - width)
-        .step_by(8)
-        .map(|start| {
-            let window = &columns[start..start + width];
-            let share = window.iter().map(|c| c.0).sum::<f32>() / width as f32;
-            let steps: Vec<f32> = window
-                .windows(2)
-                .filter_map(|p| Some((p[1].1? - p[0].1?).abs()))
-                .collect();
-            let busy = steps.iter().sum::<f32>() / steps.len().max(1) as f32;
-            (start, share - busy / 40.0)
-        })
-        .max_by(|a, b| a.1.total_cmp(&b.1))
-}
-
-/// A wall's texels without what is left against its foot, bags say, to fill
-/// unseen parts from: each column there is the wall above it, shaded as its row
-/// mostly is. So joints and doors run down to the floor, and skirting stays.
-fn without_clutter(wall: &Texels) -> Texels {
-    let reach = (CLUTTER / TEXEL) as usize;
-    let foot = wall.h.saturating_sub(reach);
-    let middle_of = |seen: &[[f32; 3]]| -> [f32; 3] {
-        std::array::from_fn(|c| median(&mut seen.iter().map(|p| p[c]).collect::<Vec<_>>()))
-    };
-    let above: Vec<Option<[f32; 3]>> = (0..wall.w)
-        .map(|x| {
-            let seen: Vec<[f32; 3]> = (foot.saturating_sub(reach)..foot)
-                .filter_map(|y| wall.texels[y * wall.w + x])
-                .collect();
-            (!seen.is_empty()).then(|| middle_of(&seen))
-        })
-        .collect();
-    let mut texels = wall.texels.clone();
-    // A row mostly unseen may show little but bags, so keeps the shade above.
-    let mut shade = [0.0; 3];
-    for y in foot..wall.h {
-        let off: Vec<[f32; 3]> = (0..wall.w)
-            .filter_map(|x| wall.texels[y * wall.w + x].zip(above[x]))
-            .map(|(t, above)| std::array::from_fn(|c| t[c] - above[c]))
-            .collect();
-        if off.len() * 4 >= wall.w {
-            shade = middle_of(&off);
-        }
-        for (x, above) in above.iter().enumerate() {
-            if let Some(above) = above {
-                texels[y * wall.w + x] = Some(std::array::from_fn(|c| above[c] + shade[c]));
-            }
-        }
-    }
-    Texels {
-        w: wall.w,
-        h: wall.h,
-        texels,
-    }
-}
-
-/// Finishes the walls, which go once round the hall: unseen parts repeat a plain
-/// sample of the same wall, else of the wall facing it, else of the best-seen
-/// one, and failing that take the colour seen at that height.
-fn finish_walls(walls: &[Texels]) -> (Vec<Vec<u8>>, [f32; 3]) {
-    const SAMPLE: usize = 100;
-    // What stands against a wall stays where it was seen and nowhere else.
-    let plain: Vec<Texels> = walls.iter().map(without_clutter).collect();
-    let rows: Vec<Vec<Option<[f32; 3]>>> = plain.iter().map(rows_of).collect();
-    // What the best-seen wall shows at each height stands in for the unseen.
-    let height = walls.first().map_or(0, |w| w.h);
-    let mut shared: Vec<Option<[f32; 3]>> = (0..height)
-        .map(|j| {
-            let best = (0..walls.len())
-                .filter(|&i| rows[i][j].is_some())
-                .max_by_key(|&i| {
-                    walls[i].texels[j * walls[i].w..(j + 1) * walls[i].w]
-                        .iter()
-                        .flatten()
-                        .count()
-                })?;
-            rows[best][j]
-        })
-        .collect();
-    spread_rows(&mut shared, [150.0, 130.0, 100.0]);
-    // Chosen by what was really seen, filled from the cleared copy.
-    let samples: Vec<Option<(usize, f32)>> =
-        walls.iter().map(|w| sample_columns(w, SAMPLE)).collect();
-    let best = (0..walls.len())
-        .filter_map(|i| samples[i].map(|(start, score)| (i, start, score)))
-        .filter(|&(_, _, score)| score > 0.3)
-        .max_by(|a, b| a.2.total_cmp(&b.2));
-    let out = walls
-        .iter()
-        .enumerate()
-        .map(|(i, wall)| {
-            let good = |j: usize| {
-                samples[j]
-                    .filter(|&(_, score)| score > 0.3)
-                    .map(|(start, _)| (j, start))
-            };
-            let from = good(i)
-                .or_else(|| good((i + 2) % walls.len()))
-                .or(best.map(|(j, start, _)| (j, start)));
-            let under: Vec<Option<[f32; 3]>> = (0..wall.w * wall.h)
-                .map(|k| {
-                    let (x, y) = (k % wall.w, k / wall.w);
-                    from.and_then(|(j, start)| {
-                        let at = start + folded(x as isize - start as isize, SAMPLE);
-                        plain[j].texels[y * plain[j].w + at]
-                    })
-                    .or(rows[i][y])
-                    .or(shared[y])
-                })
-                .collect();
-            // Shaded as what was seen round about is.
-            let shift = shifts(&wall.texels, &under, wall.w, wall.h);
-            blend(&wall.texels, wall.w, |k| {
-                let c = under[k].unwrap_or([200.0; 3]);
-                std::array::from_fn(|n| c[n] + shift[k][n])
-            })
-        })
-        .collect();
-    (out, shared.first().copied().flatten().unwrap_or([200.0; 3]))
-}
-
-/// A card with its picture, `width` x `height` RGBA.
-struct Cut {
-    card: Card,
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
-}
-
-/// How far a court point is from the court.
-fn from_court(p: [f64; 2]) -> f64 {
-    let dx = (-p[0]).max(p[0] - 9.0).max(0.0);
-    let dy = (-p[1]).max(p[1] - 18.0).max(0.0);
-    dx.hypot(dy)
-}
-
-/// The hall's wall direction nearest `along`, if it is within `most` radians.
-fn wall_way(hall: &[[f64; 2]], along: [f64; 2], most: f64) -> Option<[f64; 2]> {
-    (0..hall.len())
-        .filter_map(|i| {
-            let (a, b) = (hall[i], hall[(i + 1) % hall.len()]);
-            let len = (b[0] - a[0]).hypot(b[1] - a[1]).max(1e-9);
-            let way = [(b[0] - a[0]) / len, (b[1] - a[1]) / len];
-            let off = (way[0] * along[0] + way[1] * along[1])
-                .abs()
-                .min(1.0)
-                .acos();
-            (off <= most).then_some((off, way))
-        })
-        .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, way)| way)
-}
-
-/// Stands each thing up as a flat cut-out, textured so that from the camera it
-/// looks just as filmed. A wide thing, a row of barriers say, runs across the
-/// view, so it stands along the wall direction nearest that, and floor showing
-/// through it is left clear; others face the camera.
-fn cards(plate: &Plate, place: &[[f32; 2]], floor: &FloorColour, hall: &[[f64; 2]]) -> Vec<Cut> {
-    let (w, h) = (plate.w, plate.h);
-    let eye = plate.camera.position();
-    let mut found = patches(&plate.mask, w, h, THING);
-    found.retain(|p| p.len() >= 150);
-    found.sort_by_key(|p| std::cmp::Reverse(p.len()));
-    let mut out: Vec<Cut> = Vec::new();
-    for patch in found {
-        if out.len() == CARDS {
-            break;
-        }
-        let mut lowest = std::collections::BTreeMap::new();
-        for &i in &patch {
-            let row = lowest.entry(i % w).or_insert(0);
-            *row = (*row).max(i / w);
-        }
-        let left = lowest.keys().next().copied().unwrap_or(0);
-        let right = lowest.keys().next_back().copied().unwrap_or(0);
-        let top_row = patch.iter().map(|i| i / w).min().unwrap_or(0);
-        let bottom_row = patch.iter().map(|i| i / w).max().unwrap_or(0);
-        if bottom_row - top_row < 10 {
-            continue;
-        }
-        let wide = right - left > 2 * (bottom_row - top_row);
-        // Where the depth model puts its points; its lowest pixels often
-        // aren't where it stands, the foot being too slight to see.
-        let places: Vec<[f64; 2]> = patch
-            .iter()
-            .step_by(3)
-            .filter(|&&i| !place[i][0].is_nan())
-            .map(|&i| place[i].map(f64::from))
-            .collect();
-        if places.is_empty() {
-            continue;
-        }
-        let middle_of = [0, 1].map(|k| {
-            f64::from(median(
-                &mut places.iter().map(|p| p[k] as f32).collect::<Vec<_>>(),
-            ))
-        });
-        let to_eye = [eye[0] - middle_of[0], eye[1] - middle_of[1]];
-        let len = to_eye[0].hypot(to_eye[1]).max(1e-6);
-        let facing_eye = [-to_eye[1] / len, to_eye[0] / len];
-        let at = middle_of;
-        let along = if wide {
-            wall_way(hall, facing_eye, 0.8).unwrap_or(facing_eye)
-        } else {
-            facing_eye
-        };
-        let mut facing = [along[1], -along[0]];
-        if facing[0] * (eye[0] - at[0]) + facing[1] * (eye[1] - at[1]) < 0.0 {
-            facing = [-facing[0], -facing[1]];
-        }
-        // Columns run left to right as seen from in front.
-        let across = [-facing[1], facing[0]];
-        let on_plane = |i: usize| {
-            let (from, ray) = plate
-                .camera
-                .sight(plate.lens((i % w) as f64 + 0.5, (i / w) as f64 + 0.5));
-            let denom = ray[0] * facing[0] + ray[1] * facing[1];
-            (denom.abs() > 1e-6).then(|| {
-                let k = ((at[0] - from[0]) * facing[0] + (at[1] - from[1]) * facing[1]) / denom;
-                let p: [f64; 3] = std::array::from_fn(|c| from[c] + ray[c] * k);
-                (
-                    ((p[0] - at[0]) * across[0] + (p[1] - at[1]) * across[1]) as f32,
-                    p[2] as f32,
-                )
-            })
-        };
-        let spots: Vec<(f32, f32)> = patch
-            .iter()
-            .step_by(3)
-            .filter_map(|&i| on_plane(i))
-            .collect();
-        if spots.len() < 4 {
-            continue;
-        }
-        let mut s: Vec<f32> = spots.iter().map(|p| p.0).collect();
-        let mut z: Vec<f32> = spots.iter().map(|p| p.1).collect();
-        s.sort_by(f32::total_cmp);
-        z.sort_by(f32::total_cmp);
-        let pick = |v: &[f32], q: f32| f64::from(v[((v.len() - 1) as f32 * q) as usize]);
-        let (low, high) = (pick(&s, 0.005), pick(&s, 0.995));
-        let (width, top) = (high - low, pick(&z, 0.99).min(3.5));
-        if !(0.1..=30.0).contains(&width) || !(0.15..=3.5).contains(&top) {
-            continue;
-        }
-        let middle = (low + high) / 2.0;
-        let at = [at[0] + across[0] * middle, at[1] + across[1] * middle];
-        if !within(hall, at, 0.2) || from_court(at) < CLEAR {
-            continue;
-        }
-        let cw = ((width / 0.015) as usize).clamp(8, 2048);
-        let ch = ((top / 0.015) as usize).clamp(8, 256);
-        let mut inside: HashSet<usize> = patch.iter().copied().collect();
-        // Its legs and foot, down to the floor.
-        for &i in &patch {
-            if !place[i][0].is_nan() {
-                inside.extend(
-                    foot(plate, i, at.map(|v| v as f32))
-                        .into_iter()
-                        .filter(|&j| unlike_floor(plate, floor, j)),
-                );
-            }
-        }
-        if wide {
-            // What shows floor, or a line painted on it, is seen through.
-            inside.retain(|&i| {
-                let c: [f32; 3] = std::array::from_fn(|k| f32::from(plate.rgb[i * 3 + k]));
-                floor.like(c) < 0.1 && luminance(c) < 160.0
-            });
-        }
-        // Mostly floor and lines is something flat taken for standing.
-        if inside
-            .iter()
-            .filter(|&&i| unlike_floor(plate, floor, i))
-            .count()
-            * 10
-            < inside.len() * 3
-        {
-            continue;
-        }
-        // A sliver beside the net is an edge of its posts or antennas, which
-        // are built in 3D.
-        let by_net = |i: usize| {
-            let (x, row) = (i % w, i - i % w);
-            (x.saturating_sub(8)..(x + 9).min(w)).any(|x| plate.mask[row + x] & NET != 0)
-        };
-        if width < 0.5 && patch.iter().any(|&i| by_net(i)) {
-            continue;
-        }
-        let mut rgba = vec![0u8; cw * ch * 4];
-        let mut any = 0;
-        for j in 0..ch {
-            let z = top * (1.0 - (j as f64 + 0.5) / ch as f64);
-            for i in 0..cw {
-                let s = ((i as f64 + 0.5) / cw as f64 - 0.5) * width;
-                let p = [at[0] + across[0] * s, at[1] + across[1] * s, z];
-                let Some(q) = plate.project(p) else { continue };
-                if !plate.inside(q, 1.0) || !inside.contains(&plate.index(q)) {
-                    continue;
-                }
-                let c = to_u8(plate.colour(q));
-                rgba[(j * cw + i) * 4..][..4].copy_from_slice(&[c[0], c[1], c[2], 255]);
-                any += 1;
-            }
-        }
-        if any * 20 < cw * ch {
-            continue;
-        }
-        let card = Card {
-            file: format!("card-{}.png", out.len()),
-            at: at.map(|v| v as f32),
-            facing: facing.map(|v| v as f32),
-            width: width as f32,
-            top: top as f32,
-        };
-        out.push(Cut {
-            card,
-            width: cw,
-            height: ch,
-            rgba,
-        });
-    }
-    out
 }
 
 /// Makes the hall of one video and saves it in the library.
@@ -1961,27 +1250,6 @@ pub fn build(
         .collect::<Result<_>>()?;
     progress("hall", SAMPLES + 4, STEPS)?;
 
-    let mut depth = DepthModel::open(manifest.get(DEPTH_MODEL)?, models, runtime)?;
-    let place = mark_things(&mut plate, &mut depth, &kinds, &floor, &corners)?;
-    drop(depth);
-    progress("hall", SAMPLES + 8, STEPS)?;
-    let ground = Ground {
-        file: "floor.png".into(),
-        x0: corners.iter().map(|c| c[0]).fold(f64::INFINITY, f64::min) as f32,
-        y0: corners.iter().map(|c| c[1]).fold(f64::INFINITY, f64::min) as f32,
-        x1: corners
-            .iter()
-            .map(|c| c[0])
-            .fold(f64::NEG_INFINITY, f64::max) as f32,
-        y1: corners
-            .iter()
-            .map(|c| c[1])
-            .fold(f64::NEG_INFINITY, f64::max) as f32,
-    };
-    let (fw, fh, floor_pixels) = floor_texture(&plate, &ground, &floor);
-    library.save_reconstruction(id, &ground.file, &png(fw, fh, false, &floor_pixels)?)?;
-    progress("hall", SAMPLES + 9, STEPS)?;
-
     // Walls run left to right seen from inside: corner i to corner i + 1 the way
     // round, turned if that order runs the wrong way.
     let turn = {
@@ -1999,43 +1267,32 @@ pub fn build(
             }
         })
         .collect();
-    let textures: Vec<Texels> = ends
+    let seen: Vec<_> = ends.iter().map(|&(a, b, _)| rows(&plate, a, b)).collect();
+    let painted = paint(&seen);
+    // The roof is hardly ever in sight, so it goes by the walls' upper part.
+    let upper = painted
         .iter()
-        .map(|&(a, b, _)| wall_texture(&plate, a, b))
-        .collect();
-    let (finished, upper) = finish_walls(&textures);
-    let mut walls = Vec::new();
-    for (i, ((texture, pixels), &(a, b, seen))) in
-        textures.iter().zip(&finished).zip(&ends).enumerate()
-    {
-        let file = format!("wall-{i}.png");
-        library.save_reconstruction(id, &file, &png(texture.w, texture.h, false, pixels)?)?;
-        walls.push(Wall {
-            file,
+        .filter_map(|bands| bands.last())
+        .map(|band| band.colour)
+        .max_by_key(|c| c.iter().map(|&v| u32::from(v)).sum::<u32>())
+        .context("no walls")?;
+    let walls = ends
+        .iter()
+        .zip(painted)
+        .map(|(&(a, b, found), bands)| Wall {
             a: a.map(|v| v as f32),
             b: b.map(|v| v as f32),
-            found: seen,
-        });
-    }
-    progress("hall", SAMPLES + 10, STEPS)?;
-
-    let mut stood = Vec::new();
-    for cut in cards(&plate, &place, &floor, &corners) {
-        library.save_reconstruction(
-            id,
-            &cut.card.file,
-            &png(cut.width, cut.height, true, &cut.rgba)?,
-        )?;
-        stood.push(cut.card);
-    }
+            found,
+            bands,
+        })
+        .collect();
     let hall = Hall {
         stamp,
-        floor: ground,
         walls,
         height: WALL_HEIGHT as f32,
-        cards: stood,
         floor_colour: to_u8(floor.rgb()),
-        upper_colour: to_u8(upper),
+        boards: boards(&plate, &floor, &corners),
+        upper_colour: upper,
     };
     library.save_reconstruction(id, FILE, &serde_json::to_vec(&hall)?)?;
     progress("hall", STEPS, STEPS)?;
@@ -2045,29 +1302,6 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lines_cross_and_the_hall_holds_its_middle() {
-        let lines: Vec<(Side, Line)> = SIDES
-            .iter()
-            .map(|&s| {
-                (
-                    s,
-                    Line {
-                        distance: 5.0,
-                        skew: 0.0,
-                    },
-                )
-            })
-            .collect();
-        let order = [0, 2, 1, 3];
-        let corners: Vec<[f64; 2]> = (0..4)
-            .map(|i| crossing(lines[order[i]], lines[order[(i + 3) % 4]]).unwrap())
-            .collect();
-        assert!(within(&corners, [4.5, 9.0], 1.0), "{corners:?}");
-        assert!(!within(&corners, [-5.5, 9.0], 0.0), "{corners:?}");
-        assert!(!within(&corners, [-4.5, 9.0], 1.0), "{corners:?}");
-    }
 
     #[test]
     fn a_wall_is_found_among_stray_points() {
@@ -2089,85 +1323,71 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_cut_off_by_the_edge_is_by_the_lens_and_a_line_is_not() {
-        let (w, h) = (480, 240);
-        let mut kinds = vec![0u8; w * h];
-        // A round thing on the right edge, a line running down to the left one.
-        for y in 0..h {
-            for x in 0..w {
-                if (x as f32 - 479.0).hypot(y as f32 - 100.0) < 30.0
-                    || (x < 200 && y.abs_diff(150 + x / 4) <= 1)
-                {
-                    kinds[y * w + x] = 1;
-                }
-            }
+    fn a_wall_has_the_colours_it_changes_between_and_a_door_leaves_no_mark() {
+        let (brown, white) = ([150.0, 110.0, 60.0], [170.0, 175.0, 160.0]);
+        let mut rows: Vec<Option<[f32; 3]>> = (0..180)
+            .map(|j| Some(if j < 70 { brown } else { white }))
+            .collect();
+        rows[..10].fill(None);
+        // The light on the upper part falls off, and a rail runs along it.
+        for (j, row) in rows.iter_mut().enumerate().skip(70) {
+            *row = row.map(|c| c.map(|v| v + (j as f32 - 125.0) * 0.2));
         }
-        let found = by_lens(&kinds, w, h);
-        assert_eq!(found.len(), 1);
-        assert!(found[0].contains(&(100 * w + 479)));
+        rows[120] = Some([20.0; 3]);
+        let (found, _) = bands(&rows).unwrap();
+        assert_eq!(found.len(), 2, "{found:?}");
+        assert!((found[0].top - 3.5).abs() < 0.06, "{found:?}");
+        assert_eq!(found[0].colour, [150, 110, 60]);
+
+        let plain = vec![Some(white); 180];
+        assert_eq!(bands(&plain).unwrap().0.len(), 1);
+        assert!(bands(&[None; 180]).is_none());
     }
 
     #[test]
-    fn a_bag_against_a_wall_is_left_out_and_joints_and_skirting_stay() {
-        let (w, h) = (40, 360);
-        let (brown, black, dark) = ([150.0, 110.0, 60.0], [20.0, 20.0, 20.0], [90.0, 60.0, 30.0]);
-        let mut texels = vec![Some(brown); w * h];
-        for y in 0..h {
-            texels[y * w + 20] = Some(dark);
-        }
-        texels[(h - 5) * w..].fill(Some(dark));
-        for y in h - 30..h - 12 {
-            texels[y * w + 5..y * w + 10].fill(Some(black));
-        }
-        let plain = without_clutter(&Texels { w, h, texels }).texels;
-        assert_eq!(plain[(h - 20) * w + 7], Some(brown));
-        assert_eq!(plain[(h - 20) * w + 11], Some(brown));
-        assert_eq!(plain[(h - 20) * w + 20], Some(dark));
-        assert_eq!(plain[(h - 2) * w + 3], Some(dark));
+    fn windows_do_not_colour_a_wall() {
+        let (brown, black, frame) = ([150.0, 110.0, 60.0], [20.0; 3], [210.0; 3]);
+        let mut row = vec![brown; 40];
+        row.extend(vec![black; 35]);
+        row.extend(vec![frame; 25]);
+        assert_eq!(commonest(&row), (brown, 0.4));
+    }
+
+    #[test]
+    fn walls_painted_alike_match_and_a_curtain_stays() {
+        let wall = |joint: usize, low: [f32; 3], high: [f32; 3]| -> Vec<Option<[f32; 3]>> {
+            (0..180)
+                .map(|j| Some(if j < joint { low } else { high }))
+                .collect()
+        };
+        let (brown, white) = ([150.0, 110.0, 60.0], [170.0, 175.0, 160.0]);
+        let walls = paint(&[
+            (wall(70, brown, white), 0.9),
+            (wall(80, brown.map(|v| v - 12.0), white.map(|v| v + 6.0)), 0.6),
+            (wall(40, [25.0, 35.0, 70.0], [80.0, 105.0, 150.0]), 0.8),
+            (vec![None; 180], 0.0),
+        ]);
+        assert_eq!(walls[1], walls[0]);
+        assert_eq!(walls[0][0].colour, [150, 110, 60]);
+        assert_eq!(walls[0][1].colour, [176, 181, 166]);
+        assert!((walls[1][0].top - 3.5).abs() < 0.06);
+        assert_eq!(walls[3], walls[0]);
+        assert_eq!(walls[2][0].colour, [25, 35, 70]);
+    }
+
+    #[test]
+    fn wood_is_told_from_a_painted_floor() {
+        assert!(wooden([180.0, 151.0, 97.0]) && wooden([165.0, 144.0, 121.0]));
+        assert!(!wooden([60.0, 110.0, 160.0]) && !wooden([80.0, 150.0, 90.0]));
+        assert!(!wooden([190.0, 60.0, 50.0]) && !wooden([150.0, 150.0, 148.0]));
     }
 
     #[test]
     fn growing_marks_the_pixels_around() {
         let mut mask = vec![0u8; 25];
-        mask[12] = THING;
-        grow(&mut mask, 5, 5, THING, NEAR_THING, 1);
-        assert_eq!(mask.iter().filter(|&&m| m & NEAR_THING != 0).count(), 9);
-        assert_eq!(mask.iter().filter(|&&m| m & THING != 0).count(), 1);
-    }
-
-    #[test]
-    fn opening_keeps_a_slope_and_cuts_off_a_bump() {
-        let (w, h) = (60, 40);
-        let mut values: Vec<f32> = (0..w * h)
-            .map(|i| (i % w) as f32 * 0.01 + (i / w) as f32 * 0.02)
-            .collect();
-        values[20 * w + 30] += 1.0;
-        values[20 * w + 31] += 1.0;
-        let base = opening(&values, w, h, 3);
-        assert!(values[20 * w + 30] - base[20 * w + 30] > 0.9);
-        assert!((values[10 * w + 10] - base[10 * w + 10]).abs() < 0.1);
-    }
-
-    #[test]
-    fn unseen_texels_take_the_colour_around() {
-        let (w, h) = (16, 16);
-        let texels: Vec<Option<[f32; 3]>> = (0..w * h)
-            .map(|k| {
-                let (x, y) = (k % w, k / w);
-                (!(5..11).contains(&x) || !(5..11).contains(&y)).then_some([80.0, 90.0, 100.0])
-            })
-            .collect();
-        for c in smooth(&texels, w, h, [0.0; 3]) {
-            assert!(
-                (c[0] - 80.0).abs() < 1.0 && (c[2] - 100.0).abs() < 1.0,
-                "{c:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tile_folds_back_and_forth() {
-        let folds: Vec<usize> = (-3..8).map(|i| folded(i, 3)).collect();
-        assert_eq!(folds, [2, 1, 0, 0, 1, 2, 2, 1, 0, 0, 1]);
+        mask[12] = NET;
+        grow(&mut mask, 5, 5, NET, THING, 1);
+        assert_eq!(mask.iter().filter(|&&m| m & THING != 0).count(), 9);
+        assert_eq!(mask.iter().filter(|&&m| m & NET != 0).count(), 1);
     }
 }

@@ -334,16 +334,16 @@ fn middle(mut values: Vec<f64>) -> f64 {
 }
 
 /// The camera, ready to say where a point appears and how that changes with it.
-struct Eye {
-    rows: [V3; 3],
-    shift: V3,
+pub(super) struct Eye {
+    pub(super) rows: [V3; 3],
+    pub(super) shift: V3,
     focal: f64,
     k1: f64,
     centre: [f64; 2],
 }
 
 impl Eye {
-    fn new(camera: &Camera) -> Eye {
+    pub(super) fn new(camera: &Camera) -> Eye {
         // The turn's columns are where it takes the court's axes.
         let turned = |v: V3| {
             let r = camera.rotation;
@@ -375,8 +375,13 @@ impl Eye {
         }
     }
 
+    /// Where the camera is.
+    pub(super) fn position(&self) -> V3 {
+        std::array::from_fn(|c| -(0..3).map(|r| self.rows[r][c] * self.shift[r]).sum::<f64>())
+    }
+
     /// Where `p` appears, and how the two pixel numbers change with it.
-    fn look(&self, p: V3) -> Option<([f64; 2], [V3; 2])> {
+    pub(super) fn look(&self, p: V3) -> Option<([f64; 2], [V3; 2])> {
         let c: V3 = std::array::from_fn(|i| dot(self.rows[i], p) + self.shift[i]);
         if c[2] <= 0.1 {
             return None;
@@ -497,16 +502,22 @@ fn planted(samples: &[Sample], lift: &[f64], side: usize, metres: f64) -> Vec<bo
 
 /// One point's own errors through time, as a banded matrix: what it takes to
 /// solve for that point alone, which is nearly the whole problem.
-struct Band {
+pub(super) struct Band {
     /// The lower half of the matrix: `low[i][k]` is the element (i, i - k).
-    low: Vec<[f64; WIDE + 1]>,
+    pub(super) low: Vec<[f64; WIDE + 1]>,
 }
 
 /// A movement's errors reach two readings back, three numbers each.
 const WIDE: usize = 8;
 
 impl Band {
-    fn factor(&mut self) {
+    pub(super) fn new(rows: usize) -> Band {
+        Band {
+            low: vec![[0.0; WIDE + 1]; rows],
+        }
+    }
+
+    pub(super) fn factor(&mut self) {
         for i in 0..self.low.len() {
             for j in i.saturating_sub(WIDE)..=i {
                 let mut s = self.low[i][i - j];
@@ -522,7 +533,7 @@ impl Band {
         }
     }
 
-    fn solve(&self, b: &mut [f64]) {
+    pub(super) fn solve(&self, b: &mut [f64]) {
         let n = b.len();
         for i in 0..n {
             let mut s = b[i];

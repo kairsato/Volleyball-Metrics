@@ -20,9 +20,9 @@ import numpy as np
 import onnxruntime as ort
 
 ROOT = Path(__file__).resolve().parent.parent
-# Weights to convert from stay in the repository; the models themselves live in the app's folder.
+# Weights to convert from stay in the repository; the models themselves live in the app's library.
 SOURCE = ROOT / "models" / "source"
-_APP = Path(os.environ.get("LOCALAPPDATA", "")) / "org.vball.analytics" / "models"
+_APP = Path(os.environ.get("LOCALAPPDATA", "")) / "org.vball.analytics" / "library" / "models"
 MODELS = _APP if (_APP / "manifest.toml").is_file() else ROOT / "models"
 M0 = ROOT / "data" / "m0"
 MEAN, STD = np.float32([0.485, 0.456, 0.406]), np.float32([0.229, 0.224, 0.225])

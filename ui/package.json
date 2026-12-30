@@ -6,7 +6,14 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "check-app": "node tests/app.mjs"
+    "check-app": "node tests/app.mjs",
+    "check-reconstruction": "node --test tests/reconstruction.mjs",
+    "check-insights": "node --test tests/insights.mjs",
+    "check-playlists": "node --test tests/playlists.mjs",
+    "check-group": "node --test tests/group.mjs",
+    "check-steer": "node --test tests/steer.mjs",
+    "check-units": "node --test tests/units.mjs",
+    "check-auto": "node --test tests/auto.mjs"
   },
   "dependencies": {
     "@radix-ui/react-slider": "^1.6.4",

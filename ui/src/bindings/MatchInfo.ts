@@ -18,6 +18,8 @@ team1: number | null, team2: number | null,
 practice: boolean, 
 /**
  * Sides whose players aren't of interest: ticked for this video, or for the
- * team in every video. Read here; changed only with `save_ignored`.
+ * team in every video. Read here; changed only with `save_ignored`. As the
+ * library has it this is only what was ticked; the analyser's `ignored` adds
+ * a side whose team it doesn't know.
  */
 ignored: [boolean, boolean], };
